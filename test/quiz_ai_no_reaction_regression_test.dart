@@ -29,7 +29,6 @@
 //      否则用户贴出自检结论我也判断不出死在哪一步。
 import 'dart:convert';
 
-import 'package:box/features/quiz_plugin/data/quiz_engine.dart';
 import 'package:box/features/quiz_plugin/domain/quiz_config.dart';
 import 'package:box/features/quiz_plugin/domain/quiz_search_policy.dart';
 import 'package:box/features/quiz_plugin/presentation/quiz_plugin_entry.dart';

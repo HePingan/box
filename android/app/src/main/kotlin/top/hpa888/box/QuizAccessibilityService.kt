@@ -127,6 +127,16 @@ class QuizAccessibilityService : AccessibilityService() {
             "正确答案", "我的答案", "答题卡", "考试记录"
         )
 
+        /**
+         * `NOISE_CONTAINS` 的 contains 匹配只在**不超过这个长度**的行上生效。
+         *
+         * 噪声词最长 4 字（「查看解析」），而它们要拦的是按钮/标签行（通常 2~8 字）；
+         * 真实题干最短 7 字、中位数 26 字。阈值 12 让「查看解析」「正确答案」这类
+         * 按钮照旧被挡，同时不再误删含「广告」等词的正常题干
+         * （线上实测有 1 题因此读不到，见 [isNoiseLine]）。
+         */
+        private const val NOISE_CONTAINS_MAX_LEN = 12
+
         private val QUIZ_KEYWORDS = setOf(
             "题", "A.", "B.", "C.", "D.", "A、", "B、", "C、", "D、",
             "单选", "多选", "判断", "选择", "答案", "题目", "解析",
@@ -4684,13 +4694,26 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
         val debugCapture: Boolean = false,
     )
 
+    /// 噪声行判定（`NOISE_CONTAINS` 用 contains，必须先限定行长度）。
+    ///
+    /// 2026-11-29：`NOISE_CONTAINS.none { line.contains(it) }` 会对**整行**做子串匹配，
+    /// 于是含「广告」「正确答案」这类词的正常题干被整行删掉。实测线上题库
+    /// 3616 题里有 1 题（「机动车喷涂、粘贴标识或者车身广告…」）因此读不到题干。
+    /// 影响面小（0.03%）但性质是错的：噪声表里那些词全都是**按钮/标签文字**，
+    /// 而真实题干中位数 26 字、最短 7 字 —— 所以只对短行启用 contains 匹配。
+    private fun isNoiseLine(line: String): Boolean {
+        if (NOISE_LINES.contains(line)) return true
+        // 长行基本是题干/解析，不参与 contains 过滤（contains 只用来抓按钮文字）。
+        if (line.length > NOISE_CONTAINS_MAX_LEN) return false
+        return NOISE_CONTAINS.any { line.contains(it) }
+    }
+
     private fun normalizeQuizText(candidates: List<String>, config: CaptureConfig): String {
         val lines = candidates
             .map { it.trim().replace(Regex("\\s+"), " ") }
             .filter { line ->
                 line.isNotBlank() && line.length <= 180 &&
-                        (!config.filterNoise ||
-                                (!NOISE_LINES.contains(line) && NOISE_CONTAINS.none { noise -> line.contains(noise) }))
+                        (!config.filterNoise || !isNoiseLine(line))
             }
             .distinct()
             .toMutableList()

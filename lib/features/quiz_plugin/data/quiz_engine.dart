@@ -1298,8 +1298,18 @@ class QuizEngine {
       'chat_template_kwargs': {'thinking': false},
     });
 
-    // 指数退避：实测 503 会连续命中数次，退避窗口取 2s/5s/10s/15s。
-    const backoffsMs = [2000, 5000, 10000, 15000];
+    // 指数退避：实测 503 会连续命中数次。
+    //
+    // ⚠️ 2026-11-29：原为 [2000, 5000, 10000, 15000]（总和 32s）。45s 硬顶里
+    // 只剩 45-32 = **13s** 给最后一次请求，而后端**单次**上游预算就有 35s
+    // （后台 `quizVisionUpstreamBudgetSeconds`，刻意小于客户端硬顶，
+    // 免得客户端已经放弃、后端还在跑并照旧扣额度）。13s < 35s ⇒ 第 5 次尝试
+    // 必然超时，唯一效果是让用户白等 15s 才看到同一句失败。
+    //
+    // 口径：**退避总和 ≤ engineHard - 后端单次预算 = 45 - 35 = 10s**，
+    // 否则最后一次重试注定被掐。取 [1000, 3000, 6000] = 10s，正好留满 35s。
+    // 退避变短不会更吵上游：上游要的是「别立刻重打」，1s/3s/6s 已足够错开。
+    const backoffsMs = [1000, 3000, 6000];
     const hardTimeout = QuizVisionTimeouts.engineHard;
     Object? lastError;
     var lastAuthFlaky = false; // 401/403「渠道鉴权不稳」标志（循环内赋值，循环后用）
