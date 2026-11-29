@@ -1115,12 +1115,23 @@ class QuizEngine {
     if (mapped.isEmpty) return null;
     // 命中现场：这条日志和上面的「拒绝」日志成对出现，一眼能看出
     // 这一题是「根本没进到打分」还是「打分后被某个闸门拒了」。
+    //
+    // ⚠️ 2026-11-29 事故后的加强：用户报「助手给了相反答案」时，
+    // 原日志只有 n/score，**查不出它到底命中了题库里哪一条**，
+    // 也无法判断是「命中错题」还是「命中对题但答案被显示翻面」。
+    // 现在把命中条目的 qid、题干匹配分 q、选项分 o、答案原文都记上。
     QuizDiag.log(
       QuizDiagStage.match,
       'HIT',
       fields: {
         'n': mapped.length,
         'score': mapped.first.confidence,
+        'qid': top.first.item.id,
+        'q': top.first.qScore,
+        'o': top.first.oScore,
+        'ans': mapped.first.correctAnswer.isEmpty
+            ? '(空)'
+            : mapped.first.correctAnswer,
       },
     );
     return mapped;
@@ -1258,10 +1269,36 @@ class QuizEngine {
     if (target.contains(hay) || hay.contains(target)) {
       final shorter = min(hay.length, target.length);
       final longer = max(hay.length, target.length);
-      return longer == 0 ? 0 : (72 + shorter / longer * 24).round();
+      if (longer == 0) return 0;
+      final ratio = shorter / longer;
+
+      // ⚠️ 2026-11-29 事故：原公式 `72 + ratio * 24` 下限 72，
+      // 只要两段题干有**任何**包含关系就几乎必然 ≥72 分，直接越过
+      // `qScore >= 60` 的候选闸门。真机后果：
+      //   读屏只抓到题干前半截「已持有小型自动挡汽车驾驶证的」（15 字），
+      //   对完整题干（37 字）得 81 分 → 判为确定命中。
+      //   而当时真正该命中的是另一条答案相反的同域题，用户照错误答案作答。
+      //
+      // 正确做法：分数必须**主要由覆盖率决定**，包含关系只给一点加成，
+      // 不能一包含就保底及格。覆盖率 < 50% 时明确判为不够格（返回 0），
+      // 让它在候选阶段就被排除，而不是靠后面的闸门补救。
+      //
+      // 参数依据（真机形态）：
+      //   · 只丢尾部几个字（覆盖 ≥ 80%）→ 应继续命中（OCR 常态）
+      //   · 只读到前半句（覆盖 ~40%）  → 不该当命中
+      if (ratio < 0.5) return 0;
+      // 50%~100% 区间线性给分：50%→60 分（刚好够候选门槛，留待选项分确认），
+      // 100%→98 分。不直接给 100：完全相同已在函数开头返回 100，
+      // 这里都是「不完全相同」的情况，留 2 分余量。
+      return (60 + (ratio - 0.5) * 76).round().clamp(0, 98);
     }
     return _similarityScore(hay, target);
   }
+
+  /// 单测接缝：直接验题干打分（2026-11-29 事故定位用）。
+  @visibleForTesting
+  int debugQuestionScore(String hay, String target) =>
+      _questionScore(hay, target);
 
   /// 试捕选项 vs 题库选项：交集占比 + 逐项最优相似度。
   int _optionsScore(Set<String> probeNorm, List<String> bankOptions) {

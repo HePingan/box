@@ -81,9 +81,55 @@ class QuizDiag {
   }
 
   /// 最近日志（内存，含所有级别，旧的在前）。自检页与「复制结论」用。
-  static List<String> recent({int limit = 20}) => _ring.length <= limit
-      ? List<String>.unmodifiable(_ring)
-      : _ring.sublist(_ring.length - limit);
+  ///
+  /// ## 为什么要折叠重复（2026-11-29 事故后改）
+  ///
+  /// 用户在解析页时，读屏每 0.3 秒产出一次 `PARSE 题干为空`，几秒内就能刷
+  /// 十几条。原来直接取最后 20 条，**真正关键的那条命中/拒绝记录被噪音挤掉**，
+  /// 导致我拿到自检报告也复现不了「助手为什么给出了相反答案」——
+  /// 缺的正是给出答案那一次的日志。
+  ///
+  /// 现在：连续重复的同类噪音折叠成一条，尾巴标注「×N」。
+  /// 不丢信息（次数还在），但把窗口让给真正有区分度的记录。
+  static List<String> recent({int limit = 20}) {
+    if (_ring.isEmpty) return const [];
+    final collapsed = <String>[];
+    var prevKey = '';
+    var prevIdx = -1;
+    var runCount = 0;
+    for (final entry in _ring) {
+      final key = _dedupeKey(entry);
+      if (key == prevKey && prevIdx >= 0) {
+        runCount++;
+        // 用最新一条覆盖（时间戳随之更新），并标注累计次数
+        collapsed[prevIdx] = runCount > 1
+            ? '$entry (×$runCount)'
+            : entry;
+        continue;
+      }
+      prevKey = key;
+      prevIdx = collapsed.length;
+      runCount = 1;
+      collapsed.add(entry);
+    }
+    return collapsed.length <= limit
+        ? List<String>.unmodifiable(collapsed)
+        : collapsed.sublist(collapsed.length - limit);
+  }
+
+  /// 折叠用的键：去掉时间戳与「(×N)」后缀，保留阶段与结论正文。
+  ///
+  /// 刻意**保留数字字段**（qLen/opts/cand 等）—— 它们变化时说明状态真的变了，
+  /// 不属于重复噪音，必须各自成条。
+  static String _dedupeKey(String entry) {
+    var s = entry;
+    // 去掉前导 [时间]
+    final close = s.indexOf(']');
+    if (s.startsWith('[') && close > 0) s = s.substring(close + 1);
+    // 去掉折叠后缀
+    s = s.replaceAll(RegExp(r'\s*\(×\d+\)$'), '');
+    return s.trim();
+  }
 
   /// 落本机的重要事件（warn/error，旧的在前）。
   static Future<List<String>> important({int limit = 20}) async {
