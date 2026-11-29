@@ -147,6 +147,18 @@ class QuizAccessibilityService : AccessibilityService() {
 
         private const val MAX_TREE_DEPTH = 40
 
+        /**
+         * 「未指定区域」的哨兵值：让 [collectText] 的带参重载能区分
+         * 「沿用 screenRegion（旧行为）」和「整屏（null）」。
+         *
+         * 不能直接用 null 表示整屏，因为 Kotlin 里 null 同时也意味着
+         * 「没传参数」；用一个永远不可能等于真实区域的矩形做哨兵。
+         * 类型是 **RectF** —— 与 `screenRegion` 一致。
+         * 判定见 [isSameAsUnspecified]。
+         */
+        @JvmField
+        internal val UNSPECIFIED_REGION = RectF(-999_999f, -999_999f, -999_999f, -999_999f)
+
         private var lastWindowCaptureAt = 0L
         private var lastTextCaptureAt = 0L
         private var lastContentCaptureAt = 0L
@@ -247,6 +259,34 @@ class QuizAccessibilityService : AccessibilityService() {
         fun captureRegionIfRunning(callback: (ByteArray?) -> Unit): Boolean {
             val svc = runningService ?: return false
             svc.captureRegionScreenshot(callback)
+            return true
+        }
+
+        /**
+         * 「完整自证」用的**只读探针**：读一次屏，把文本与诊断原样回报给 Dart。
+         *
+         * 与 [probeFromSavedRegionIfRunning] 的根本区别：**绝不触发搜题**、
+         * **绝不弹悬浮窗**、**不要求已框选区域**。它只回答一个问题：
+         * 「无障碍服务此刻到底能不能读到前台 App 的文字？」
+         *
+         * 为什么需要它（2026-11-29）：用户在自检页（Box 自己的界面）点试搜，
+         * 此时前台是 Box 而不是题目 App。原来的 probe 路径会：
+         *   ① 因 screenRegion 为空而弹框选界面；
+         *   ② 读到文本后直接 invokeMethod("searchWithProbeText") 触发搜题。
+         * 两者都让「我只想知道能不能读屏」变成不可能。
+         *
+         * 返回 false 表示服务没在跑（调用方据此给出「服务被系统清理」的结论）；
+         * 服务在跑则通过 [callback] 回报，可能为 null（窗口读不到）。
+         *
+         * @param bypassRegion true 时忽略已框选区域，读整个前台窗口。
+         *        自检场景必须为 true —— 用户手上通常是空区域。
+         */
+        fun readScreenProbeIfRunning(
+            bypassRegion: Boolean,
+            callback: (Map<String, Any?>?) -> Unit,
+        ): Boolean {
+            val svc = runningService ?: return false
+            svc.mainHandler.post { svc.readScreenProbe(bypassRegion, callback) }
             return true
         }
 
@@ -3434,7 +3474,121 @@ class QuizAccessibilityService : AccessibilityService() {
         return visit(root, 0)
     }
 
-        private fun probeNodesFromSavedRegion(attempt: Int = 0) {
+    /**
+     * 只读读屏探针：读一次前台窗口的文字，做完诊断后原样回报给 Dart。
+     *
+     * **不做的事（这是它和 probeNodesFromSavedRegion 的核心区别）**：
+     *   - 不调用 invokeMethod 触发搜题；
+     *   - 不弹悬浮窗、不进框选；
+     *   - 不修改 screenRegion / pendingProbeAfterRegion 等任何状态。
+     *
+     * 因此可以在任何时候安全调用，包括前台是 Box 自己（自检页）时。
+     *
+     * 回报内容设计成「能让 Dart 侧直接下结论」的形状：
+     *   ok / reason / pkg / chars / lines / text / ms / bypassRegion / regionUsed
+     *
+     * 失败原因分开给（ok=false + reason），不要合并成一句 toast ——
+     * 「服务没在跑」「窗口读不到」「读到空文本」三种的处置完全不同。
+     */
+    private fun readScreenProbe(
+        bypassRegion: Boolean,
+        callback: (Map<String, Any?>?) -> Unit,
+    ) {
+        val started = System.currentTimeMillis()
+        fun elapsed(): Long = System.currentTimeMillis() - started
+
+        // 区域：bypassRegion 时整屏（传 null），否则用已保存区域。
+        // 全程走参数，**不改 screenRegion** —— 那是后台自动搜题也在读的共享状态。
+        val region: RectF? = if (bypassRegion) null else (screenRegion ?: loadRegion())
+        if (!bypassRegion && region == null) {
+            callback(
+                mapOf(
+                    "ok" to false,
+                    "reason" to "no_region",
+                    "detail" to "没有已保存的识别区域。自检请使用「整屏读取」模式。",
+                    "ms" to elapsed(),
+                    "bypassRegion" to bypassRegion,
+                ),
+            )
+            return
+        }
+
+        val root = try {
+            resolveProbeRoot()
+        } catch (e: Throwable) {
+            Log.w(TAG, "readScreenProbe: resolveProbeRoot failed", e)
+            null
+        }
+        if (root == null) {
+            callback(
+                mapOf(
+                    "ok" to false,
+                    "reason" to "no_window",
+                    "detail" to "读不到前台窗口节点。常见原因：当前 App 禁止无障碍读取、" +
+                        "或前台焦点停在本插件自己的浮层上。",
+                    "ms" to elapsed(),
+                    "bypassRegion" to bypassRegion,
+                ),
+            )
+            return
+        }
+
+        val pkg = try {
+            root.packageName?.toString().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+
+        // collectText 用区域做命中过滤。整屏模式传 null（不做过滤），
+        // 已框选模式传具体 region；两种都不碰共享的 screenRegion。
+        val candidates = mutableListOf<String>()
+        try {
+            collectText(root, candidates, 0, region)
+        } catch (e: Throwable) {
+            Log.w(TAG, "readScreenProbe: collectText failed", e)
+        }
+
+        val lines = candidates
+            .map { it.trim().replace(Regex("\\s+"), " ") }
+            .filter { it.isNotBlank() }
+            .distinct()
+        val text = lines.joinToString("\n")
+
+        if (text.isBlank()) {
+            callback(
+                mapOf(
+                    "ok" to false,
+                    "reason" to "empty_text",
+                    "detail" to "能连到前台窗口（$pkg），但没读到任何文字。" +
+                        "可能是页面还没加载完，或该页面用图片/Canvas 绘制（无障碍读不到）。",
+                    "pkg" to pkg,
+                    "chars" to 0,
+                    "ms" to elapsed(),
+                    "bypassRegion" to bypassRegion,
+                ),
+            )
+            return
+        }
+
+        callback(
+            mapOf(
+                "ok" to true,
+                "reason" to "ok",
+                "pkg" to pkg,
+                "chars" to text.length,
+                "lines" to lines.size,
+                // 只回前 4000 字：够 Dart 侧判断"是不是题目页"，又不至于把
+                // 整屏聊天记录/列表塞过通道。超长时由 Dart 侧再做截断与摘要。
+                "text" to if (text.length > 4000) text.substring(0, 4000) else text,
+                "truncated" to (text.length > 4000),
+                "regionUsed" to (if (bypassRegion) "整屏" else "已框选区域"),
+                "ms" to elapsed(),
+                "bypassRegion" to bypassRegion,
+            ),
+        )
+    }
+
+    private fun probeNodesFromSavedRegion(attempt: Int = 0) {
         // 优先内存区域，否则从持久化恢复（冷启动/服务重建后 screenRegion 可能为空）
         var region = screenRegion ?: loadRegion()
         if (region != null) screenRegion = region
@@ -4774,12 +4928,27 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
     }
 
     private fun collectText(node: AccessibilityNodeInfo, out: MutableList<String>, depth: Int) {
+        collectText(node, out, depth, UNSPECIFIED_REGION)
+    }
+
+    private fun collectText(
+        node: AccessibilityNodeInfo,
+        out: MutableList<String>,
+        depth: Int,
+        regionOverride: RectF?,
+    ) {
         if (depth > MAX_TREE_DEPTH) return
         if (!node.isVisibleToUser) return
 
         val bounds = Rect()
         node.getBoundsInScreen(bounds)
-        if (!isNodeInsideSelectedRegion(bounds)) return
+        // regionOverride == UNSPECIFIED_REGION 表示沿用原有行为（读 screenRegion）；
+        // 只读探针传入具体区域或 null（整屏），不碰共享状态。
+        if (regionOverride.isSameAsUnspecified()) {
+            if (!isNodeInsideSelectedRegion(bounds)) return
+        } else {
+            if (!isNodeInsideRegion(bounds, regionOverride)) return
+        }
 
         // 跳过明显的图标/导航 chrome，但 Button 可能承载 A/B/C/D 选项，不能一刀切。
         val cls = node.className?.toString() ?: ""
@@ -4796,7 +4965,10 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
 
         for (i in 0 until node.childCount) {
             node.getChild(i)?.let { child ->
-                collectText(child, out, depth + 1)
+                // ⚠️ 必须把 regionOverride 透传下去：漏传会让子节点退回
+                // 「读 screenRegion」的旧行为，整屏探针就又变成受区域限制，
+                // 而且子节点数量远多于根，症状表现为「只读到很少几行」。
+                collectText(child, out, depth + 1, regionOverride)
             }
         }
     }
@@ -4806,6 +4978,26 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
         if (bounds.isEmpty) return true
         val nodeRect = RectF(bounds)
         return RectF.intersects(region, nodeRect) || region.contains(nodeRect.centerX(), nodeRect.centerY())
+    }
+
+    /**
+     * 显式区域的同款判定，供只读探针使用。
+     *
+     * 为什么不能靠「临时改 screenRegion 再恢复」：那是共享可变状态，
+     * 后台的自动搜题链路也在读它，改的瞬间可能被读到，导致一次真实搜题
+     * 拿到错误的区域（甚至读到整屏其它 App 的文字）。区域必须走参数。
+     *
+     * 注意 `screenRegion` 的真实类型是 **RectF**（不是 Rect），
+     * 入参必须跟着用 RectF，否则 RectF.intersects 的重载选不上。
+     *
+     * @param regionOverride null 表示整屏（不做命中过滤）。
+     */
+    private fun isNodeInsideRegion(bounds: Rect, regionOverride: RectF?): Boolean {
+        if (regionOverride == null) return true
+        if (bounds.isEmpty) return true
+        val nodeRect = RectF(bounds)
+        return RectF.intersects(regionOverride, nodeRect) ||
+            regionOverride.contains(nodeRect.centerX(), nodeRect.centerY())
     }
 
     /** 保存题图区域（独立于 OCR 识别区域），同样按前台包记忆。 */
@@ -4972,4 +5164,16 @@ private fun hitSimilarityColor(sim: Int): Int = when {
     sim >= 90 -> 0xFF12B76A.toInt()
     sim >= 70 -> 0xFFF59E0B.toInt()
     else -> 0xFF98A2B3.toInt()
+}
+
+/**
+ * 判定一个 Rect 是否是 [QuizAccessibilityService.UNSPECIFIED_REGION] 哨兵。
+ *
+ * 放在文件顶层（而不是类里）是因为 `Rect` 是 Android 框架类型，
+ * 扩展函数不能声明在被它引用的类的 companion 内部递归引用。
+ */
+internal fun RectF?.isSameAsUnspecified(): Boolean {
+    val r = this ?: return false
+    return r.left == -999_999f && r.top == -999_999f &&
+        r.right == -999_999f && r.bottom == -999_999f
 }

@@ -412,6 +412,32 @@ class MainActivity : FlutterActivity() {
                     val ok = QuizAccessibilityService.probeFromSavedRegionIfRunning()
                     result.success(ok)
                 }
+                "readScreenProbe" -> {
+                    // 只读探针：读一次前台窗口文本并回报，不触发搜题、不弹浮层。
+                    // 自检页用它判断「无障碍服务此刻到底能不能读屏」。
+                    val bypassRegion = call.argument<Boolean>("bypassRegion") ?: true
+                    val started = QuizAccessibilityService.readScreenProbeIfRunning(
+                        bypassRegion,
+                    ) { payload ->
+                        // 回调在无障碍服务的主线程上执行，必须切回 Activity 的
+                        // UI 线程再回 result（MethodChannel.Result 要求主线程）。
+                        runOnUiThread { result.success(payload) }
+                    }
+                    if (!started) {
+                        // 服务没在跑：直接给结构化结论，而不是让 Dart 侧等超时。
+                        result.success(
+                            mapOf(
+                                "ok" to false,
+                                "reason" to "service_not_running",
+                                "detail" to "无障碍服务进程没有在运行。" +
+                                    "系统可能把它清理了：到「设置 → 无障碍」确认服务仍开启，" +
+                                    "并在系统设置里放行 Box 的自启动 / 后台运行。",
+                                "ms" to 0,
+                                "bypassRegion" to bypassRegion,
+                            ),
+                        )
+                    }
+                }
                 "onConfigChanged" -> {
                     val ok = QuizAccessibilityService.onConfigChangedIfRunning()
                     result.success(ok)

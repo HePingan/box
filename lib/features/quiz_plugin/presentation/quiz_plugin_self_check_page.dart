@@ -38,6 +38,7 @@ class QuizPluginSelfCheckPage extends StatefulWidget {
     required List<String> recent,
     required List<String> important,
     String? bankQuality,
+    String? screenRead,
     String? quizProbe,
     String? quizProbeInput,
   }) {
@@ -51,6 +52,10 @@ class QuizPluginSelfCheckPage extends StatefulWidget {
       buffer.writeln('· $bankQuality');
     }
     buffer.writeln('· 截图自测：$probe');
+    if (screenRead != null && screenRead.isNotEmpty) {
+      // 不含读到的文本正文：屏幕内容可能含个人信息。
+      buffer.writeln('· $screenRead');
+    }
     if (quizProbe != null && quizProbe.isNotEmpty) {
       // 只放结论行，不放用户输入的题干原文 —— 题干可能含个人/考场信息，
       // 而用户会把整份报告贴进聊天。结论行已足够定位问题。
@@ -104,6 +109,11 @@ class _QuizPluginSelfCheckPageState extends State<QuizPluginSelfCheckPage> {
   /// 那一格不该又变回「未测试」，否则他会以为没跑过。
   static QuizProbeOutcome? _lastQuizProbe;
   static String _lastQuizProbeInput = '';
+  static QuizScreenReadOutcome? _lastScreenRead;
+
+  /// 完整自证的第一段：只读读屏，不搜题。
+  QuizScreenReadOutcome? _screenRead;
+  bool _screenReading = false;
   final TextEditingController _probeInputController = TextEditingController();
   QuizProbeOutcome? _quizProbe;
   bool _quizProbing = false;
@@ -125,8 +135,30 @@ class _QuizPluginSelfCheckPageState extends State<QuizPluginSelfCheckPage> {
   void initState() {
     super.initState();
     _quizProbe = _lastQuizProbe;
+    _screenRead = _lastScreenRead;
     _probeInputController.text = _lastQuizProbeInput;
     _load();
+  }
+
+  /// 完整自证第一段：只读读屏，判断「无障碍此刻能不能读到前台文字」。
+  ///
+  /// 读到文本后**顺带**把猜出的题干填进下面的输入框，用户就不用再手打一遍。
+  /// 填进去的只是草稿，用户可以改 —— 猜错了也不影响判断读屏是否正常。
+  Future<void> _runScreenRead() async {
+    setState(() => _screenReading = true);
+    final outcome = await QuizPluginEntry.readScreenProbe(bypassRegion: true);
+    _lastScreenRead = outcome;
+    QuizDiag.log(QuizDiagStage.result, '自检：${outcome.reportLine}');
+    if (!mounted) return;
+    setState(() {
+      _screenRead = outcome;
+      _screenReading = false;
+      // 只在输入框为空时自动填，避免覆盖用户已经输入的题目。
+      if (_probeInputController.text.trim().isEmpty) {
+        final guess = outcome.suggestedQuestion;
+        if (guess.isNotEmpty) _probeInputController.text = guess;
+      }
+    });
   }
 
   @override
@@ -337,6 +369,7 @@ class _QuizPluginSelfCheckPageState extends State<QuizPluginSelfCheckPage> {
     recent: _recent,
     important: _important,
     bankQuality: _quality?.describe(),
+    screenRead: _screenRead?.reportLine,
     quizProbe: _quizProbe?.reportLine,
     quizProbeInput: _lastQuizProbeInput,
   );
@@ -382,6 +415,126 @@ class _QuizPluginSelfCheckPageState extends State<QuizPluginSelfCheckPage> {
     return SelectableText(
       lines.join('\n'),
       style: const TextStyle(fontFamily: 'monospace', fontSize: 12, height: 1.5),
+    );
+  }
+
+  /// 步骤标题：带序号与完成状态，让「卡在哪一步」一眼可见。
+  Widget _stepHeader(String step, String label, bool done) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: AppTokens.spaceXs),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+            decoration: BoxDecoration(
+              color: done
+                  ? AppTokens.success.withValues(alpha: 0.12)
+                  : AppTokens.surfaceMuted,
+              borderRadius: BorderRadius.circular(4),
+            ),
+            child: Text(
+              step,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                color: done ? AppTokens.success : AppTokens.textSecondary,
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              label,
+              style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+            ),
+          ),
+          if (done) Icon(Icons.check_circle, size: 14, color: AppTokens.success),
+        ],
+      ),
+    );
+  }
+
+  /// 读屏探针结论文本框。
+  ///
+  /// 失败时把原生给的 `detail` 原样显示 —— 它已经写明「哪种原因、该怎么办」，
+  /// 在 UI 层再改写一遍只会丢信息。
+  Widget _screenReadBox(QuizScreenReadOutcome o) {
+    final color = o.ok ? AppTokens.success : AppTokens.danger;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(AppTokens.spaceMd),
+      decoration: BoxDecoration(
+        color: Color.alphaBlend(
+          color.withValues(alpha: 0.07),
+          AppTokens.surface,
+        ),
+        borderRadius: BorderRadius.circular(AppTokens.radiusXs),
+        border: Border.all(color: color.withValues(alpha: 0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                o.ok ? Icons.check_circle_rounded : Icons.error_rounded,
+                size: 18,
+                color: color,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  o.headline,
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                    color: color,
+                    fontSize: 13,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: AppTokens.spaceXs),
+          Text(
+            '包名：${o.packageName.isEmpty ? '—' : o.packageName} · '
+            '耗时 ${o.elapsedMs}ms · ${o.lines} 行',
+            style: TextStyle(fontSize: 11, color: AppTokens.textSecondary),
+          ),
+          if (o.detail.isNotEmpty) ...[
+            const SizedBox(height: AppTokens.spaceXs),
+            Text(o.detail, style: const TextStyle(fontSize: 12, height: 1.4)),
+          ],
+          if (o.ok && o.text.isNotEmpty) ...[
+            const SizedBox(height: AppTokens.spaceXs),
+            // 读到的原文折叠起来：默认不占屏幕，但能展开核对
+            // 「是不是真的读到了题」——这是判断读屏有没有用的直接证据。
+            Theme(
+              data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+              child: ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                childrenPadding: EdgeInsets.zero,
+                dense: true,
+                title: const Text('读到的原文', style: TextStyle(fontSize: 12)),
+                children: [
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(AppTokens.spaceSm),
+                    color: AppTokens.surfaceMuted,
+                    child: SelectableText(
+                      o.text,
+                      style: const TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 11,
+                        height: 1.45,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 
@@ -508,14 +661,51 @@ class _QuizPluginSelfCheckPageState extends State<QuizPluginSelfCheckPage> {
                   ],
                 ),
                 _card(
-                  title: '读屏试搜（题库到底有没有这题）',
+                  title: '完整自证（读屏 → 搜题）',
                   children: [
                     const Text(
-                      '贴一句题干或整段题目文字，用与真机搜题完全相同的配置跑一次。'
-                      '「点了没反应」里最难区分的就是「题库没这题」和「有题但拒绝作答」，'
-                      '这里能直接看出来。',
+                      '分两步，哪一步断了就停在哪一步 —— 不用再靠猜。'
+                      '第一步只读屏、不搜题；第二步用与真机相同的配置搜一次。',
                     ),
+
+                    // ── 第一步：只读读屏 ──
                     const SizedBox(height: AppTokens.spaceSm),
+                    _stepHeader('第 1 步', '无障碍能不能读到屏幕', _screenRead != null),
+                    const Text(
+                      '请先切到题目页再回来点（读的是「当前前台 App」的文字）。',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                    const SizedBox(height: AppTokens.spaceXs),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: FilledButton.tonalIcon(
+                        onPressed: _screenReading ? null : _runScreenRead,
+                        icon: _screenReading
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.visibility_rounded, size: 18),
+                        label: Text(_screenReading ? '正在读屏…' : '只读屏（不搜题）'),
+                      ),
+                    ),
+                    if (_screenRead != null) ...[
+                      const SizedBox(height: AppTokens.spaceXs),
+                      _screenReadBox(_screenRead!),
+                    ],
+
+                    const SizedBox(height: AppTokens.spaceMd),
+                    Divider(height: 1, color: AppTokens.divider),
+                    const SizedBox(height: AppTokens.spaceMd),
+
+                    // ── 第二步：用同一套配置搜一次 ──
+                    _stepHeader('第 2 步', '题库能不能答出来', _quizProbe != null),
+                    const Text(
+                      '上面读到的题干已自动填入下方，也可自己改。',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                    const SizedBox(height: AppTokens.spaceXs),
                     TextField(
                       controller: _probeInputController,
                       minLines: 2,
@@ -538,11 +728,11 @@ class _QuizPluginSelfCheckPageState extends State<QuizPluginSelfCheckPage> {
                                 child: CircularProgressIndicator(strokeWidth: 2),
                               )
                             : const Icon(Icons.manage_search, size: 18),
-                        label: Text(_quizProbing ? '正在搜…' : '跑一次试搜'),
+                        label: Text(_quizProbing ? '正在搜…' : '搜一次'),
                       ),
                     ),
                     if (_quizProbe != null) ...[
-                      const SizedBox(height: AppTokens.spaceSm),
+                      const SizedBox(height: AppTokens.spaceXs),
                       _probeResultBox(_quizProbe!),
                     ],
                   ],

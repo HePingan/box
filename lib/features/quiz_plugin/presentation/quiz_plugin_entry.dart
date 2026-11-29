@@ -23,6 +23,7 @@ import '../data/quiz_ocr_client.dart';
 import '../data/quiz_vision_reporter.dart';
 import '../data/quiz_vision_server_config.dart';
 import '../domain/quiz_diag.dart';
+import '../domain/quiz_probe.dart';
 import '../domain/quiz_search_policy.dart';
 import '../domain/quiz_vision_endpoint.dart';
 import '../domain/quiz_vision_usage.dart';
@@ -187,6 +188,44 @@ class QuizPluginEntry {
   static Future<QuizEngine> engineForProbe() async {
     final config = await loadConfig();
     return _engineForAutoSearch ??= QuizEngine(config: config);
+  }
+
+  /// 只读读屏探针：读一次前台窗口文字，**不触发搜题、不弹浮层**。
+  ///
+  /// 返回结构化结论（见 [QuizScreenReadOutcome]），全部失败原因分开给：
+  /// 服务没在跑 / 读不到窗口 / 读到空文本，三者的处置完全不同。
+  ///
+  /// 为什么要有超时：`invokeMethod` 等原生回包，若无障碍服务在主线程上
+  /// 卡住（历史上出现过 `rootInActiveWindow` 遍历死循环），这里的 await
+  /// 会**永远挂住**，界面停在「正在读取…」。任何等待都必须有终点。
+  static Future<QuizScreenReadOutcome> readScreenProbe({
+    bool bypassRegion = true,
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    try {
+      final raw = await _channel
+          .invokeMapMethod<String, dynamic>(
+            'readScreenProbe',
+            {'bypassRegion': bypassRegion},
+          )
+          .timeout(timeout);
+      return QuizScreenReadOutcome.fromNative(raw);
+    } catch (e) {
+      return QuizScreenReadOutcome(
+        ok: false,
+        reason: e is TimeoutException ? 'timeout' : 'channel_error',
+        detail: e is TimeoutException
+            ? '读取超时（${timeout.inSeconds}s）。无障碍服务可能卡住了，'
+                  '可先把服务关掉再打开，然后重试。'
+            : '通道调用失败：$e',
+        packageName: '',
+        chars: 0,
+        lines: 0,
+        text: '',
+        elapsedMs: 0,
+        bypassRegion: bypassRegion,
+      );
+    }
   }
 
   static Future<QuizConfig> loadConfig() async {

@@ -124,6 +124,128 @@ class QuizProbeOutcome {
       '答案数=$answerCount 题干爆炸=$stemExplosion';
 }
 
+/// 只读读屏探针的结论：无障碍服务此刻到底能不能读到前台 App 的文字。
+///
+/// 这是「完整自证」的**第一段**：它只回答「读不读得到」，不搜索。
+/// 第二段（搜不搜得到）由 [QuizProbeOutcome] 负责。两段分开是有意的 ——
+/// 合成一个按钮就又会变成「点了没反应，不知道卡在哪」。
+class QuizScreenReadOutcome {
+  const QuizScreenReadOutcome({
+    required this.ok,
+    required this.reason,
+    required this.detail,
+    required this.packageName,
+    required this.chars,
+    required this.lines,
+    required this.text,
+    required this.elapsedMs,
+    required this.bypassRegion,
+  });
+
+  /// 从原生回包构造。原生可能给 null（服务在跑但没回调）。
+  factory QuizScreenReadOutcome.fromNative(Map<String, dynamic>? raw) {
+    if (raw == null) {
+      return const QuizScreenReadOutcome(
+        ok: false,
+        reason: 'no_payload',
+        detail: '无障碍服务没有返回结果（可能刚被系统重建，服务稍后才就绪）。再点一次通常就好。',
+        packageName: '',
+        chars: 0,
+        lines: 0,
+        text: '',
+        elapsedMs: 0,
+        bypassRegion: true,
+      );
+    }
+    return QuizScreenReadOutcome(
+      ok: raw['ok'] == true,
+      reason: '${raw['reason'] ?? ''}',
+      detail: '${raw['detail'] ?? ''}',
+      packageName: '${raw['pkg'] ?? ''}',
+      chars: (raw['chars'] as num?)?.toInt() ?? 0,
+      lines: (raw['lines'] as num?)?.toInt() ?? 0,
+      text: '${raw['text'] ?? ''}',
+      elapsedMs: (raw['ms'] as num?)?.toInt() ?? 0,
+      bypassRegion: raw['bypassRegion'] == true,
+    );
+  }
+
+  final bool ok;
+
+  /// ok / service_not_running / no_window / empty_text / no_region / timeout / channel_error
+  final String reason;
+  final String detail;
+  final String packageName;
+  final int chars;
+  final int lines;
+
+  /// 读到的文本（原生侧已截断到 4000 字）。
+  final String text;
+  final int elapsedMs;
+  final bool bypassRegion;
+
+  /// 给用户看的一句结论。
+  ///
+  /// 每一种 reason 对应**不同的下一步动作**，不能合并成「读取失败」：
+  ///   service_not_running → 去开服务 / 放行自启动（不是代码问题）
+  ///   no_window           → 前台 App 禁止无障碍读取，或焦点在浮层上
+  ///   empty_text          → 能读窗口但没有文字，可能是图片/Canvas 渲染
+  String get headline => switch (reason) {
+    'ok' when ok => '读屏正常：读到 $chars 字',
+    'service_not_running' => '无障碍服务没在运行',
+    'no_window' => '读不到前台窗口',
+    'empty_text' => '能连到窗口，但没读到文字',
+    'no_region' => '没有识别区域',
+    'timeout' => '读取超时',
+    'no_payload' => '服务没返回结果',
+    _ => ok ? '读屏正常' : '读取失败',
+  };
+
+  /// 从读到的文本里猜「这像不像一道题」，并给出可试搜的题干。
+  ///
+  /// 只做**轻量启发**，不做完整解析：这里的目标是让用户少粘一次，
+  /// 猜错了也能改。抽不出时返回空串，UI 提示「没自动识别到题目」。
+  String get suggestedQuestion {
+    if (!ok || text.trim().isEmpty) return '';
+    final lines = text
+        .split('\n')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    // 题干特征：长度适中、含疑问/选择语气、不以选项字母开头。
+    final optRe = RegExp(r'^[A-HＡ-Ｈ][\.、．:：)]');
+    for (final line in lines) {
+      if (optRe.hasMatch(line)) continue;
+      if (line.length < 6 || line.length > 120) continue;
+      if (line.contains('?') ||
+          line.contains('？') ||
+          line.contains('（ ）') ||
+          line.contains('()') ||
+          line.contains('____') ||
+          line.contains('什么') ||
+          line.contains('属于') ||
+          line.contains('应当') ||
+          line.contains('下列') ||
+          line.contains('正确') ||
+          line.contains('错误')) {
+        return line;
+      }
+    }
+    // 退一步：取最长的一条非选项文本。
+    String best = '';
+    for (final line in lines) {
+      if (optRe.hasMatch(line)) continue;
+      if (line.length <= 120 && line.length > best.length) best = line;
+    }
+    return best;
+  }
+
+  /// 给「复制结论」用的一行（不含文本正文，避免泄露屏幕内容）。
+  String get reportLine => '读屏探针：$headline | reason=$reason '
+      '包名=${packageName.isEmpty ? '—' : packageName} '
+      '字数=$chars 行数=$lines 耗时=${elapsedMs}ms';
+}
+
 /// 用**与真机相同的引擎配置**跑一次搜索。
 ///
 /// 参数 [engine] 由调用方传入（生产上传入 App 实际在用的那个），
