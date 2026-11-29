@@ -177,6 +177,18 @@ class QuizPluginEntry {
   static final QuizCaptureSessionCoordinator _coordinator =
       QuizCaptureSessionCoordinator();
 
+  /// 供自检页「读屏试搜」使用的引擎实例。
+  ///
+  /// **必须复用** `_engineForAutoSearch` 这个单例，不能 new 一个新的：
+  /// 自检的意义就是「用真机搜题时完全相同的那套配置再跑一次」。
+  /// 另建实例会因为配置未加载/未同步而与真实行为不一致，那份报告就成了假证据。
+  ///
+  /// 若还没被创建过，就用当前已保存的配置创建一次（与其它入口一致）。
+  static Future<QuizEngine> engineForProbe() async {
+    final config = await loadConfig();
+    return _engineForAutoSearch ??= QuizEngine(config: config);
+  }
+
   static Future<QuizConfig> loadConfig() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_configKey);

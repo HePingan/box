@@ -50,6 +50,40 @@ void main() {
       expect(report, isNot(contains('sk-')));
     });
 
+    test('试搜结论进报告，但题干原文不进（隐私）', () {
+      const input = '机动车仪表板上如图所示指示灯亮，提示右侧车门未关闭。';
+      final report = QuizPluginSelfCheckPage.buildReport(
+        status: const {'当前阶段': '准备'},
+        probe: '未测试',
+        recent: const [],
+        important: const [],
+        quizProbe: '试搜：题库没有命中 | 来源=本地题库 耗时=8ms 答案数=0 题干爆炸=false',
+        quizProbeInput: input,
+      );
+
+      // 结论行必须在：这是判断「有没有这题」的唯一凭据
+      expect(report, contains('试搜：题库没有命中'));
+      expect(report, contains('来源=本地题库'));
+      // 只记长度，不记原文 —— 题干可能带考场/个人信息，而报告会被贴进聊天
+      expect(report, contains('试搜输入：${input.length} 字'));
+      expect(
+        report,
+        isNot(contains('指示灯')),
+        reason: '题干原文不能出现在报告里（用户会把整份报告贴出来）',
+      );
+    });
+
+    test('没有试搜时报告不出现试搜段', () {
+      final report = QuizPluginSelfCheckPage.buildReport(
+        status: const {'当前阶段': '准备'},
+        probe: '未测试',
+        recent: const [],
+        important: const [],
+      );
+      expect(report, isNot(contains('试搜：')));
+      expect(report, isNot(contains('试搜输入')));
+    });
+
     test('没有日志时给「（无）」而不是空白', () {
       final report = QuizPluginSelfCheckPage.buildReport(
         status: const {'当前阶段': '准备'},

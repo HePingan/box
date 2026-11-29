@@ -21,6 +21,7 @@ import '../data/quiz_vision_server_config.dart';
 import '../domain/quiz_bank.dart';
 import '../domain/quiz_bank_quality.dart';
 import '../domain/quiz_diag.dart';
+import '../domain/quiz_probe.dart';
 import '../domain/quiz_vision_timeouts.dart';
 import '../domain/quiz_vision_usage.dart';
 import 'quiz_plugin_entry.dart';
@@ -37,6 +38,8 @@ class QuizPluginSelfCheckPage extends StatefulWidget {
     required List<String> recent,
     required List<String> important,
     String? bankQuality,
+    String? quizProbe,
+    String? quizProbeInput,
   }) {
     final buffer = StringBuffer()
       ..writeln('【答题助手自检】')
@@ -47,8 +50,17 @@ class QuizPluginSelfCheckPage extends StatefulWidget {
     if (bankQuality != null && bankQuality.isNotEmpty) {
       buffer.writeln('· $bankQuality');
     }
+    buffer.writeln('· 截图自测：$probe');
+    if (quizProbe != null && quizProbe.isNotEmpty) {
+      // 只放结论行，不放用户输入的题干原文 —— 题干可能含个人/考场信息，
+      // 而用户会把整份报告贴进聊天。结论行已足够定位问题。
+      buffer.writeln('· $quizProbe');
+      if (quizProbeInput != null && quizProbeInput.isNotEmpty) {
+        // 只记长度，同样不记原文。
+        buffer.writeln('· 试搜输入：${quizProbeInput.length} 字');
+      }
+    }
     buffer
-      ..writeln('· 截图自测：$probe')
       ..writeln()
       ..writeln('【最近日志】');
     if (recent.isEmpty) {
@@ -86,6 +98,16 @@ class _QuizPluginSelfCheckPageState extends State<QuizPluginSelfCheckPage> {
 
   bool _loading = true;
 
+  /// 读屏试搜的输入框与最近一次结论。
+  ///
+  /// 结论跨页面实例保留（与 `_lastProbe` 同理）：用户试完退出再进来看报告时，
+  /// 那一格不该又变回「未测试」，否则他会以为没跑过。
+  static QuizProbeOutcome? _lastQuizProbe;
+  static String _lastQuizProbeInput = '';
+  final TextEditingController _probeInputController = TextEditingController();
+  QuizProbeOutcome? _quizProbe;
+  bool _quizProbing = false;
+
   /// 只看凭证（不签发）—— 用于拉后台配置。
   final QuizVisionCredentialResolver _resolver = QuizVisionCredentialResolver();
   final QuizVisionServerConfigClient _serverConfigClient =
@@ -102,7 +124,47 @@ class _QuizPluginSelfCheckPageState extends State<QuizPluginSelfCheckPage> {
   @override
   void initState() {
     super.initState();
+    _quizProbe = _lastQuizProbe;
+    _probeInputController.text = _lastQuizProbeInput;
     _load();
+  }
+
+  @override
+  void dispose() {
+    _probeInputController.dispose();
+    super.dispose();
+  }
+
+  /// 用**与真机相同**的引擎配置跑一次搜索，把结论摊开。
+  ///
+  /// 覆盖「题库有没有这题 / 会不会被护栏拒绝 / 耗时多少」这三类
+  /// 最难靠日志区分的情况；无障碍与截图通道由相邻的两张卡片负责。
+  Future<void> _runQuizProbe() async {
+    final input = _probeInputController.text.trim();
+    setState(() => _quizProbing = true);
+    QuizProbeOutcome outcome;
+    try {
+      final engine = await QuizPluginEntry.engineForProbe();
+      outcome = await runQuizProbe(engine, input);
+    } catch (e) {
+      outcome = QuizProbeOutcome(
+        verdict: QuizProbeVerdict.invalid,
+        headline: '试搜没跑起来',
+        detail: '原因：$e',
+        engineSource: '—',
+        elapsedMs: 0,
+        answerCount: 0,
+        stemExplosion: false,
+      );
+    }
+    _lastQuizProbe = outcome;
+    _lastQuizProbeInput = input;
+    QuizDiag.log(QuizDiagStage.result, '自检：${outcome.reportLine}');
+    if (!mounted) return;
+    setState(() {
+      _quizProbe = outcome;
+      _quizProbing = false;
+    });
   }
 
   Future<void> _load() async {
@@ -275,6 +337,8 @@ class _QuizPluginSelfCheckPageState extends State<QuizPluginSelfCheckPage> {
     recent: _recent,
     important: _important,
     bankQuality: _quality?.describe(),
+    quizProbe: _quizProbe?.reportLine,
+    quizProbeInput: _lastQuizProbeInput,
   );
 
   Future<void> _copyReport() async {
@@ -318,6 +382,64 @@ class _QuizPluginSelfCheckPageState extends State<QuizPluginSelfCheckPage> {
     return SelectableText(
       lines.join('\n'),
       style: const TextStyle(fontFamily: 'monospace', fontSize: 12, height: 1.5),
+    );
+  }
+
+  /// 试搜结论：按等级上色，让用户不用读字就能看出「能不能用」。
+  ///
+  /// 四档颜色对应四种完全不同的下一步动作：
+  ///   ok      绿 —— 正常，不必折腾
+  ///   refused 橙 —— 库里有这题但护栏拒绝，去看题图 / 去补题图
+  ///   miss    红 —— 库里没这题，去加题 / 换搜题方式
+  ///   invalid 灰 —— 输入或引擎没就绪，不是产品问题
+  Widget _probeResultBox(QuizProbeOutcome o) {
+    final (Color color, IconData icon) = switch (o.verdict) {
+      QuizProbeVerdict.ok => (AppTokens.success, Icons.check_circle_rounded),
+      QuizProbeVerdict.refused => (AppTokens.warning, Icons.shield_rounded),
+      QuizProbeVerdict.miss => (AppTokens.danger, Icons.search_off_rounded),
+      QuizProbeVerdict.invalid => (AppTokens.textTertiary, Icons.help_rounded),
+    };
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(AppTokens.spaceMd),
+      decoration: BoxDecoration(
+        color: Color.alphaBlend(
+          color.withValues(alpha: 0.07),
+          AppTokens.surface,
+        ),
+        borderRadius: BorderRadius.circular(AppTokens.radiusXs),
+        border: Border.all(color: color.withValues(alpha: 0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(icon, size: 18, color: color),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  o.headline,
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                    color: color,
+                    fontSize: 13,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: AppTokens.spaceXs),
+          SelectableText(
+            o.detail,
+            style: const TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 12,
+              height: 1.5,
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -383,6 +505,46 @@ class _QuizPluginSelfCheckPageState extends State<QuizPluginSelfCheckPage> {
                       '同题干异答案：仅凭文字无法区分，图形题请直接看题图作答。'
                       '带题图的数量远小于题目总数时，dHash 消歧基本无用，只能靠 AI 读屏。',
                     ),
+                  ],
+                ),
+                _card(
+                  title: '读屏试搜（题库到底有没有这题）',
+                  children: [
+                    const Text(
+                      '贴一句题干或整段题目文字，用与真机搜题完全相同的配置跑一次。'
+                      '「点了没反应」里最难区分的就是「题库没这题」和「有题但拒绝作答」，'
+                      '这里能直接看出来。',
+                    ),
+                    const SizedBox(height: AppTokens.spaceSm),
+                    TextField(
+                      controller: _probeInputController,
+                      minLines: 2,
+                      maxLines: 4,
+                      decoration: const InputDecoration(
+                        hintText: '例如：驾驶这种机动车上路行驶属于什么行为?',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: AppTokens.spaceSm),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: FilledButton.tonalIcon(
+                        onPressed: _quizProbing ? null : _runQuizProbe,
+                        icon: _quizProbing
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.manage_search, size: 18),
+                        label: Text(_quizProbing ? '正在搜…' : '跑一次试搜'),
+                      ),
+                    ),
+                    if (_quizProbe != null) ...[
+                      const SizedBox(height: AppTokens.spaceSm),
+                      _probeResultBox(_quizProbe!),
+                    ],
                   ],
                 ),
                 _card(
