@@ -1460,13 +1460,37 @@ class QuizEngine {
     QuizBankItem item,
     List<String> probeOptions,
   ) {
-    final answer = QuizBankTextNormalizer.normalizeOption(item.correctAnswer);
-    if (answer.isEmpty) return false;
+    final rawAnswer = item.correctAnswer.trim();
+    if (rawAnswer.isEmpty) return false;
+    final answer = QuizBankTextNormalizer.normalizeOption(rawAnswer);
     final probeNorm = probeOptions
         .map(QuizBankTextNormalizer.normalizeOption)
         .where((e) => e.isNotEmpty)
         .toList();
     if (probeNorm.isEmpty) return true; // 没有卷面证据时不做限制，交由后续闸门
+
+    // ⚠️ 2026-11-29 事故修正：答案可能存成**字母**（A/B/C/D）而不是选项文字。
+    //
+    // 真机 17:46:35 日志：
+    //   丢弃：判断题卷面命中非判断答案（题型串台） qid=quiz_0045aa20dd4f ans=A q=100
+    // 这条被打上「题型串台」，但 q=100 说明**题干逐字相同**，它正是同一道题，
+    // 只是答案存成了字母 A。我的闸门把它当成「答案是问答题那种描述」误杀了。
+    //
+    // 题库里确实存在这种存法（服务端 3616 条中 3 条答案是字母）。
+    // 字母答案能否用，取决于它指向的选项文字是否落在卷面选项集里 ——
+    // 交给 QuizAnswerAligner 判断，它有完整的字母→选项映射逻辑。
+    final letterMatch = RegExp(r'^[A-Da-d]$').firstMatch(rawAnswer);
+    if (letterMatch != null) {
+      final alignment = QuizAnswerAligner.align(
+        bankAnswer: rawAnswer,
+        bankOptions: item.options,
+        probeOptions: probeOptions,
+      );
+      // 只有真的定位到试卷选项（probeOption 非空）才放行；
+      // 定位不到说明字母指向的选项与卷面不同构，仍按串台处理。
+      return alignment.probeOption.trim().isNotEmpty;
+    }
+
     if (probeNorm.contains(answer)) return true;
 
     // 答案在题库自己的选项里、且与卷面同构（都是判断题）→ 允许，

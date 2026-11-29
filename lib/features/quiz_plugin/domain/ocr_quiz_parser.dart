@@ -465,6 +465,28 @@ class OcrQuizParser {
         return true;
       }
     }
+    // ⚠️ 2026-11-29 真机事故：选项没解析出来时，整类判断题被误判成单选题。
+    //
+    // 现场日志（17:46:37 起连续 10 次）：
+    //   PARSE parsed rawLines=3 lines=3 type=single_choice qLen=35 opts=0
+    //         sawOpt=false q="夜间在道路上会车时，应在距离 对向来车150米内将远光灯改为近光 灯。"
+    // 屏幕明明是判断题（A 正确 / B 错误），但这一帧 OCR 没读到选项，
+    // `options.isEmpty` 且 fullText 里也**没有**「判断」二字 ——
+    // 因为「判断」被 `_noiseExact` 当噪音行丢掉了，解析器看不到题型标签。
+    //
+    // 后果：题干被当单选题去匹配，选项集为空 → 选项分 0 →
+    // 频繁「未命中」+ 反复重试，用户看到悬浮窗一直空着。
+    //
+    // 补救判据：题干以句号结尾、且没有任何选项 —— 驾考里这种形态
+    // 绝大多数是判断题（选择题干多以「？」或「（ ）」结尾）。
+    // 只在**完全没读到一个选项**时生效，不会影响正常单选题。
+    if (options.isEmpty) {
+      final stem = question.trim();
+      final endsWithPeriod = stem.endsWith('。') || stem.endsWith('.');
+      final looksChoice = RegExp(r'[？?]|（\s*）|\(\s*\)|以下哪种|下列哪|哪一种|哪幅')
+          .hasMatch(stem);
+      if (endsWithPeriod && !looksChoice) return true;
+    }
     return false;
   }
 
