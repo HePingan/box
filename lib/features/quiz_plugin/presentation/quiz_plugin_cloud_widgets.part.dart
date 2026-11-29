@@ -196,23 +196,35 @@ class _CloudQuizBankCardState extends State<_CloudQuizBankCard> {
   @override
   Widget build(BuildContext context) {
     final status = _status;
-    final subtitle =
-        _progress ??
-        (status == null
-            ? '读取同步状态…'
-            : '${status.lastSyncLabel} · 本地 ${status.localCount} 题'
-                  '${status.subscribedCategories.isEmpty ? '' : ' · 已订 ${status.subscribedCategories.length} 类'}'
-                  '${status.lastSummary.isEmpty ? '' : '\n${status.lastSummary}'}');
+    final localCount = status?.localCount;
+    final syncedAt = status?.lastSyncLabel ?? '';
+    final summary = status?.lastSummary ?? '';
+
+    // 「一眼能读到的主信息」–「逐次动作明细」–「服务地址」三段分开，
+    // 不再把所有字段拼成一行。真机原来的形态是：
+    //   2026-11-29 10:05 · 本地 3613 题 · 已订 1 类增量 · 新增 0 ·
+    //   补图 0 · 本地 3613 · 驾驶理论题库-20260719
+    // 手机上一行塞 7 个字段 ⇒ 只能"扫描"不能"阅读"，且「本地」重复两次。
+    final headline = localCount == null ? '读取中…' : '$localCount';
+    final headlineUnit = localCount == null ? '' : '题';
+    final metaParts = <String>[
+      if (syncedAt.isNotEmpty) syncedAt,
+      if ((status?.subscribedCategories.length ?? 0) > 0)
+        '订阅 ${status!.subscribedCategories.length} 类',
+    ];
+
     return Card(
       margin: EdgeInsets.zero,
       child: Padding(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            // ── 标题行：图标 + 名称 + 右侧主操作 ──
             Row(
               children: [
-                const Icon(Icons.cloud_download_rounded, color: Colors.indigo),
+                const Icon(Icons.cloud_download_rounded,
+                    color: Colors.indigo, size: 20),
                 const SizedBox(width: 8),
                 const Expanded(
                   child: Text(
@@ -222,38 +234,92 @@ class _CloudQuizBankCardState extends State<_CloudQuizBankCard> {
                 ),
                 FilledButton.tonal(
                   onPressed: _busy ? null : () => _sync(),
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                  ),
                   child: Text(_busy ? '同步中' : '更新'),
                 ),
               ],
             ),
-            const SizedBox(height: 6),
-            Text(
-              subtitle,
-              style: TextStyle(fontSize: 12, color: AppTokens.textSecondary),
+            const SizedBox(height: AppTokens.spaceMd),
+
+            // ── 主数字行：题数放大，状态与时间退为次要 ──
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.baseline,
+              textBaseline: TextBaseline.alphabetic,
+              children: [
+                Text(
+                  headline,
+                  style: TextStyle(
+                    fontSize: 26,
+                    height: 1.0,
+                    fontWeight: FontWeight.w700,
+                    color: AppTokens.textPrimary,
+                  ),
+                ),
+                if (headlineUnit.isNotEmpty) ...[
+                  const SizedBox(width: 3),
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 2),
+                    child: Text(
+                      headlineUnit,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: AppTokens.textSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(width: AppTokens.spaceSm),
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.only(bottom: 2),
+                    child: Text(
+                      metaParts.isEmpty ? '尚未同步' : metaParts.join(' · '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.right,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: AppTokens.textTertiary,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
-            if (_busy) ...[
-              const SizedBox(height: 8),
-              // 确定型进度条：页数已知时显示真实比例，未知时退化不确定型。
+
+            // ── 本次动作明细：进行中的文案 / 上次同步摘要 / 无记录 ──
+            if (_busy || _progress != null) ...[
+              const SizedBox(height: AppTokens.spaceSm),
               LinearProgressIndicator(
                 minHeight: 3,
                 value: _pullTotal > 0
                     ? (_pullDone / _pullTotal).clamp(0.0, 1.0)
                     : null,
               ),
-              if (_pullTotal > 0)
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Row(
-                    children: [
-                      Text(
-                        '拉取进度：第 $_pullDone/$_pullTotal 页',
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        // 进行中的具体动作（准备全量重拉 / 补全题图 / 加载分类目录…）
+                        // 原来拼在 subtitle 里，重构后单独一行，避免和题数混在一起。
+                        _progress ?? '同步中…',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           fontSize: 11,
                           color: AppTokens.textSecondary,
                         ),
                       ),
-                      const Spacer(),
+                    ),
+                    if (_pullTotal > 0) ...[
+                      const SizedBox(width: 8),
                       Text(
+                        '第 $_pullDone/$_pullTotal 页 · '
                         '${((_pullDone / _pullTotal) * 100).clamp(0, 100).toStringAsFixed(0)}%',
                         style: TextStyle(
                           fontSize: 11,
@@ -262,31 +328,52 @@ class _CloudQuizBankCardState extends State<_CloudQuizBankCard> {
                         ),
                       ),
                     ],
+                  ],
+                ),
+              ),
+            ] else if (summary.isNotEmpty) ...[
+              const SizedBox(height: AppTokens.spaceXs),
+              Row(
+                children: [
+                  Icon(Icons.history_rounded,
+                      size: 13, color: AppTokens.textTertiary),
+                  const SizedBox(width: 4),
+                  Expanded(
+                    child: Text(
+                      '上次同步：$summary',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: AppTokens.textSecondary,
+                      ),
+                    ),
                   ),
-                ),
+                ],
+              ),
             ],
-            const SizedBox(height: 4),
-            Wrap(
-              spacing: 8,
+
+            const SizedBox(height: AppTokens.spaceXs),
+            Divider(height: 1, color: AppTokens.divider),
+            const SizedBox(height: AppTokens.spaceXs),
+
+            // ── 次级动作：三个文字按钮等距分布 ──
+            Row(
               children: [
-                TextButton(
-                  onPressed: _busy ? null : _manageSubscriptions,
-                  child: const Text('分类订阅'),
-                ),
-                TextButton(
-                  onPressed: _busy ? null : _repairImages,
-                  child: const Text('仅补图'),
-                ),
-                TextButton(
-                  onPressed: _busy ? null : () => _sync(resetCursor: true),
-                  child: const Text('全量重拉'),
+                _cardAction('分类订阅', _busy ? null : _manageSubscriptions),
+                _cardAction('仅补图', _busy ? null : _repairImages),
+                _cardAction(
+                  '全量重拉',
+                  _busy ? null : () => _sync(resetCursor: true),
                 ),
               ],
             ),
+
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               dense: true,
-              title: const Text('自动更新云端题库', style: TextStyle(fontSize: 13)),
+              title: const Text('自动更新云端题库',
+                  style: TextStyle(fontSize: 13)),
               subtitle: const Text(
                 '启动/回前台静默增量，间隔 ≥ 6 小时',
                 style: TextStyle(fontSize: 11),
@@ -301,7 +388,9 @@ class _CloudQuizBankCardState extends State<_CloudQuizBankCard> {
                     },
             ),
             Text(
-              status == null ? '同步正式发布题到本机，供离线搜题' : '服务：${status.serverUrl}',
+              status == null
+                  ? '同步正式发布题到本机，供离线搜题'
+                  : '服务：${status.serverUrl}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(fontSize: 11, color: AppTokens.textTertiary),
@@ -311,6 +400,23 @@ class _CloudQuizBankCardState extends State<_CloudQuizBankCard> {
       ),
     );
   }
+
+  /// 卡片内的次级动作：等宽、小号、无多余内边距。
+  ///
+  /// 原来三个 `TextButton` 挤在 `Wrap` 里，靠左堆叠且各自带 16px 水平内边距，
+  /// 在卡片里看起来像「一行没对齐的链接」。改为等分 + 紧凑密度。
+  Widget _cardAction(String label, VoidCallback? onPressed) => Expanded(
+        child: TextButton(
+          onPressed: onPressed,
+          style: TextButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            minimumSize: const Size(0, 32),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+          child: Text(label, style: const TextStyle(fontSize: 12)),
+        ),
+      );
 }
 
 class _CloudCategoryPicker extends StatefulWidget {

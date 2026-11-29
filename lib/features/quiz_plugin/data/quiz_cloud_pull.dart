@@ -443,8 +443,6 @@ class QuizCloudPullResult {
       reachedPageLimit || (coverage != null && !coverage!.isComplete);
 
   String get summaryText {
-    final cat = categories.where((e) => e.isNotEmpty).join('、');
-    final scope = cat.isEmpty ? '全库' : cat;
     final mode = resetCursor ? '全量' : '增量';
     final gap = (coverage != null && !coverage!.isComplete)
         ? ' · 缺 ${coverage!.missingCount} 题'
@@ -453,11 +451,21 @@ class QuizCloudPullResult {
     final limit = reachedPageLimit
         ? ' · 本次未拉完（已达 $_pagesLimitLabel 页上限），请再点一次「更新」'
         : '';
+    // ⚠️ 不要再拼 `· 本地 $localCount`：
+    // `_CloudQuizBankCard` 的 subtitle 已经写了「本地 N 题」，这里再拼一次，
+    // 真机上就是「本地 3613 题 · 成量 · 新增 0 · 补图 0 · 本地 3613 ·
+    // 驾驶理论题库-20260719」—— 同一行里 3613 出现两次（2026-11-29 用户截图）。
+    // 题数与分类也由 subtitle 展示，此处只保留「本次动作的结果」。
     return '$mode · 新增 $inserted · 补图 $imagesCached'
         '${imageFailures > 0 ? " · 图失败 $imageFailures" : ""}'
         '$limit'
-        '$gap'
-        ' · 本地 $localCount · $scope';
+        '$gap';
+  }
+
+  /// 本次同步覆盖的分类（供 UI 单独一行展示，不再塞进 [summaryText]）。
+  String get scopeLabel {
+    final cat = categories.where((e) => e.isNotEmpty).join('、');
+    return cat.isEmpty ? '全库' : cat;
   }
 
   /// 页数上限的用户可读描述（与 QuizCloudSyncService._maxSyncPages 对齐）。

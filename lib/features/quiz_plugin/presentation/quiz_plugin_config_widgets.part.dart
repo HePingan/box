@@ -58,18 +58,59 @@ class _AccessibilityStatusCardState extends State<_AccessibilityStatusCard> {
           );
 
     return Container(
-      padding: const EdgeInsets.all(AppTokens.spaceLg),
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
       decoration: BoxDecoration(
-        color: AppTokens.surface,
+        // 未启用时给一层浅红底：原来只有一行灰字 + 弱蓝色文字按钮，
+        // 用户很容易直接划过去 —— 而这恰恰是「点了没反应」的头号原因。
+        color: _checking
+            ? AppTokens.surface
+            : _enabled
+            ? AppTokens.surface
+            : Color.alphaBlend(
+                AppTokens.danger.withValues(alpha: 0.06),
+                AppTokens.surface,
+              ),
         borderRadius: BorderRadius.circular(AppTokens.radiusSm),
-        border: Border.all(color: AppTokens.divider),
+        border: Border.all(
+          color: _checking || _enabled
+              ? AppTokens.divider
+              : AppTokens.danger.withValues(alpha: 0.35),
+        ),
       ),
       child: Row(
         children: [
-          Icon(Icons.support_agent_rounded, color: color, size: 20),
-          const SizedBox(width: 12),
+          Icon(
+            _enabled
+                ? Icons.support_agent_rounded
+                : Icons.warning_amber_rounded,
+            color: color,
+            size: 20,
+          ),
+          const SizedBox(width: 10),
           Expanded(
-            child: Text(label, style: Theme.of(context).textTheme.bodyMedium),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  label,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                ),
+                if (!_checking && !_enabled) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    // 说清「不开会怎样」，而不是只说「未启用」。
+                    '不开启时，读屏类搜题（无障碍读屏 / AI 读屏）都无法工作',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: AppTokens.textSecondary,
+                    ),
+                  ),
+                ],
+              ],
+            ),
           ),
           ?action,
         ],
@@ -160,6 +201,21 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
         QuizPluginEntry.setOverlaySize(width, height);
       },
     );
+  }
+
+  /// 主开关打开时，用一句话说明「现在到底靠什么方式搜题」。
+  ///
+  /// 用户看着主开关是「开」却不出答案时，最常见的原因是他其实只开了
+  /// 无障碍读屏、但无障碍服务被 ROM 杀了；或者只开了 OCR 而 OCR 服务
+  /// 探活失败。把生效方式直接写在主开关副标题上，比让他去翻三个子开关快。
+  String _activeModesLabel() {
+    final modes = <String>[
+      if (_cfg.accessibilityCapture) '无障碍读屏',
+      if (_cfg.ocrSearch) 'OCR 截图',
+      if (_cfg.allowExternalApi) 'AI 读屏',
+    ];
+    if (modes.isEmpty) return '未选择任何搜题方式';
+    return modes.join(' + ');
   }
 
   /// 折叠分区：把平铺的十几项设置收进可展开卡片，默认收起，减少滚动。
@@ -290,7 +346,9 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
               title: const Text('启用答题助手'),
               subtitle: Text(
                 _remoteDenial == null
-                    ? '开启至少一种搜题方式即生效'
+                    ? (_cfg.enabled
+                        ? '已生效：${_activeModesLabel()}'
+                        : '关闭时下面各项的设置会保留，但不会工作')
                     : '远程已禁用：$_remoteDenial',
               ),
               value: _cfg.enabled && _remoteDenial == null,
@@ -318,7 +376,11 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('收到题目自动搜题'),
-                  subtitle: const Text('关闭后仅展示当前捕获内容，手动触发搜题'),
+                  subtitle: Text(
+                    _cfg.enabled
+                        ? '关闭后仅展示当前捕获内容，手动触发搜题'
+                        : '已打开设定，但「启用答题助手」关闭中，暂不生效',
+                  ),
                   value: _cfg.autoSearch,
                   onChanged: (v) =>
                       setState(() => _cfg = _cfg.copyWith(autoSearch: v)),
