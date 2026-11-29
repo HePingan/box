@@ -103,8 +103,24 @@ class QuizBankQualitySummary {
       if (hasImg) withImage++;
       if ((item.imageRegionHash ?? '').trim().isNotEmpty) withRegionHash++;
       if (item.isNewRule) newRule++;
+      // ⚠️ 2026-11-29 修复：口径必须与**展示层**一致，否则统计出来的
+      // 「答案越界」是假告警。
+      //
+      // 原实现用精确字符串比较 `options.any((o) => o.trim() == answer)`，
+      // 不认字母答案、不认空白归一。而题库页展示答案走的是
+      // `QuizAnswerProjection.resolve()` —— 它能：
+      //   · 把字母 'A'/'C' 投影成第 1/3 个选项的原文
+      //   · 容忍答案两侧空白、全角半角
+      //
+      // 实测（同一批 4 条题）：
+      //   统计层 answerOutOfRange = 2
+      //   展示层 needsRepair      = 0 条
+      // 也就是用户在自检页看到「答案越界 22」跑去题库页逐条核对，
+      // 会发现每条都显示得好好的 —— 白折腾。
+      //
+      // 现在统一用 QuizAnswerProjection 判：它说 needsRepair 才算真越界。
       final answer = item.correctAnswer.trim();
-      if (answer.isNotEmpty && !item.options.any((o) => o.trim() == answer)) {
+      if (answer.isNotEmpty && QuizAnswerProjection.needsRepair(item)) {
         answerOutOfRange++;
       }
     }

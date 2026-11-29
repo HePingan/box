@@ -36,10 +36,46 @@ class _QuestionImagePreview extends StatelessWidget {
   Widget build(BuildContext context) {
     final isRemote =
         source.startsWith('http://') || source.startsWith('https://');
-    final image = isRemote
-        ? Image.network(source, fit: BoxFit.contain)
-        : Image.file(File(source), fit: BoxFit.contain);
-    return SizedBox(height: 180, child: image);
+    // ⚠️ 2026-11-29 修复：必须给 errorBuilder。
+    //
+    // 原实现是裸 `Image.file(File(source))`。题库里的题图路径可能是
+    // 「曾经存在、现在没了」的状态 —— 清理缓存、换机、云盘图片还没下载下来
+    // 都会造成这种情况。此时 Flutter 会在卡片里画一个红黑错误块，
+    // 用户既看不懂也点不动，且整条题目看起来像坏了。
+    //
+    // 现在降级为一条可读提示，不影响该题其余内容（题干/选项/答案仍可看、可编辑）。
+    Widget errorBox(Object error) => Container(
+          height: 180,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: AppTokens.surface,
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(8),
+            child: Text(
+              isRemote
+                  ? '题图加载失败（网络或链接失效）'
+                  : '题图文件已不存在\n（可能被清理缓存删除，可重新选图）',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12, color: AppTokens.textSecondary),
+            ),
+          ),
+        );
+    return SizedBox(
+      height: 180,
+      child: isRemote
+          ? Image.network(
+              source,
+              fit: BoxFit.contain,
+              errorBuilder: (_, error, _) => errorBox(error),
+            )
+          : Image.file(
+              File(source),
+              fit: BoxFit.contain,
+              errorBuilder: (_, error, _) => errorBox(error),
+            ),
+    );
   }
 }
 
@@ -543,9 +579,28 @@ class _QuizBankViewPageState extends State<QuizBankViewPage>
     setState(() => _busy = true);
     try {
       // 云端镜像是只读快照：编辑必须另存为本地题，不能篡改其云端归属。
+      // ⚠️ 2026-11-29 修复：**必须传 correctAnswer**。
+      //
+      // 这里原来调 `UniqueQuizKeyGenerator.key(question, options:, image*)`，
+      // 漏了 `correctAnswer`。而真正入库/判重用的 `keyFromItem(item)`
+      // 是**包含答案**的（见 quiz_bank.dart:510）。
+      //
+      // 后果链（已在 175 实测复现）：
+      //   编辑页算的 id  quiz_0039d1d2a05e
+      //   判重用的 id    quiz_00466b266b7e      ← 永远不等
+      //   → replaceItem() 内部又会用 keyFromItem 重算并存库，
+      //     于是「编辑保存」实际存进去的 id 与这里算的 newId 无关；
+      //   → 更糟的是 importItems() 拿 keyFromItem 得到的集合去比 item.id，
+      //     任何被编辑过的题（id 已与现算不符）都会在下次「合并导入」时
+      //     被当成新题**重复插入**。
+      //   用户实测现象：手机本地 3623 条 / 服务端 3616 条，多出的正是这类残留。
+      //
+      // 另一个隐蔽后果：不传答案时同一题干+选项的两道**答案相反**的题
+      // 会算出同一个 id，互相覆盖 —— 而题库本来就允许「同题干不同答案」并存。
       final newId = UniqueQuizKeyGenerator.key(
         result.question,
         options: result.options,
+        correctAnswer: result.correctAnswer,
         imageSha256: result.imageSha256,
         imagePerceptualHash: result.imagePerceptualHash,
       );
@@ -1588,6 +1643,12 @@ class _QuizBankEditSheetState extends State<_QuizBankEditSheet> {
       remoteSubmissionId: widget.item.remoteSubmissionId,
       isNewRule: _isNewRule,
     );
+    // ⚠️ 2026-11-29 修复：换过题图后，必须用**新图**的四个字段覆盖，
+    // 包括 sha256 与两个 hash。旧实现虽然走了 withQuestionImage，
+    // 但上面 `QuizBankItem(...)` 构造时已把 imageSha256 等填成了旧值，
+    // 一旦 withQuestionImage 的字段与构造参数有出入（例如某字段为 null
+    // 就退回旧值），新旧 hash 会混在一份记录里 —— 于是匹配器拿旧指纹
+    // 去比对一张新图，同图不同版本被当成两题。
     final edited = _questionImage == null
         ? result
         : result.withQuestionImage(
@@ -1596,6 +1657,24 @@ class _QuizBankEditSheetState extends State<_QuizBankEditSheet> {
             imagePerceptualHash: _questionImage!.perceptualHash,
             imageRegionHash: _questionImage!.regionHash,
           );
+    // 自检：换图后四个字段必须都来自新图。否则宁可报错也不写脏数据。
+    if (_questionImage != null) {
+      final img = _questionImage!;
+      final consistent = edited.imageUrl == img.path &&
+          edited.imageSha256 == img.sha256 &&
+          edited.imagePerceptualHash == img.perceptualHash &&
+          edited.imageRegionHash == img.regionHash;
+      if (!consistent) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('题图指纹写入不一致，已取消保存（避免新旧指纹混用导致搜题错乱）'),
+            ),
+          );
+        }
+        return;
+      }
+    }
     Navigator.pop(context, edited);
   }
 
@@ -1628,11 +1707,17 @@ class _QuizBankEditSheetState extends State<_QuizBankEditSheet> {
               selected: {_type},
               onSelectionChanged: (s) {
                 setState(() {
+                  final wasTrueFalse = _type == QuizQuestionType.trueFalse;
                   _type = s.first;
                   if (_type == QuizQuestionType.trueFalse) {
                     _setOptionCount(2);
                     if (_opts[0].text.isEmpty) _opts[0].text = '正确';
                     if (_opts[1].text.isEmpty) _opts[1].text = '错误';
+                    // ⚠️ 2026-11-29 补：切到判断题时选项被换成 正确/错误，
+                    // 原来选中的下标可能指向被清空/改写的选项 ——
+                    // 再点保存就会把「正确」当成用户确认的答案存下去。
+                    // 这里清空选择，强制用户重新点一次。
+                    if (!wasTrueFalse) _correctIndex = null;
                   }
                 });
               },

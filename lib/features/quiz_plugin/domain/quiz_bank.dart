@@ -1380,11 +1380,17 @@ CREATE TABLE $_table (
   ) async {
     final db = await _database();
     final normalized = QuizBankImportNormalizer.canonicalize(items).items;
-    final existingIds = (await loadAll())
-        .map(UniqueQuizKeyGenerator.keyFromItem)
-        .toSet();
+    // ⚠️ 2026-11-29 修复：两侧都用 canonicalize 后的 id 比。
+    //
+    // 原实现 `existing.map(keyFromItem).toSet()` 现算 id，却拿它去比
+    // `item.id`（canonicalize 后 = keyFromItem 结果）。对「被编辑过的存量条目」
+    // 现算 id ≠ 存量 id，于是同一道题每次导入都被重复插入 ——
+    // 这是本地题库越滚越大（3623 vs 服务端 3616）的直接原因。
+    final existingCanonicalIds = QuizBankImportNormalizer.canonicalize(
+      await loadAll(),
+    ).items.map((e) => e.id).toSet();
     final newItems = normalized
-        .where((item) => !existingIds.contains(item.id))
+        .where((item) => !existingCanonicalIds.contains(item.id))
         .toList(growable: false);
     if (newItems.isNotEmpty) {
       await db.transaction((txn) async {
@@ -1640,11 +1646,23 @@ CREATE TABLE $_table (
       );
     }
     final existingItems = await loadAll();
-    final existingIds = existingItems
-        .map(UniqueQuizKeyGenerator.keyFromItem)
-        .toSet();
+    // ⚠️ 2026-11-29 修复：判重要拿**双方都规范化后**的 id 比，不能一边现算一边用存量 id。
+    //
+    // 原实现：
+    //   final existingIds = existingItems.map(keyFromItem).toSet();  // 现算
+    //   final duplicateInBank = items.where((i) => existingIds.contains(i.id)); // 用存量 id
+    // `items` 已经过 `canonicalize()`，其 id 就是 `keyFromItem` 的结果，
+    // 所以「同一条题」本该相等 —— 但存量库里**被编辑过的条目** id 仍是编辑时
+    // 写入的旧值（历史上 `_edit` 漏传 correctAnswer 造成），现算的 id 与它不等。
+    // 于是这些题在每次合并导入时都被判成「新题」重复插入。
+    //
+    // 现在两侧都用 `canonicalize()` 规范化后的 id 比较，
+    // 存量 id 与现算不符也能正确识别为同一题。
+    final existingCanonicalIds = QuizBankImportNormalizer.canonicalize(
+      existingItems,
+    ).items.map((e) => e.id).toSet();
     final duplicateInBank = items
-        .where((item) => existingIds.contains(item.id))
+        .where((item) => existingCanonicalIds.contains(item.id))
         .length;
     final added = items.length - duplicateInBank;
     final merged = await importItems(items);
