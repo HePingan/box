@@ -51,17 +51,20 @@ String _overlayTextForAnswer(QuizAnswer answer) {
   );
   if (answerLine.isNotEmpty) return answerLine;
 
-  final optionLike = lines.firstWhere(
-    (line) =>
-        RegExp(r'^[A-DＡ-Ｄ][.、．:：)].+').hasMatch(line) ||
-        RegExp(r'^[A-DＡ-Ｄ]$').hasMatch(line) ||
-        ((line.contains('正确') || line.contains('错误')) && line.length <= 12),
-    orElse: () => '',
-  );
-  if (optionLike.isNotEmpty) {
-    return optionLike.startsWith('答案') ? optionLike : '答案：$optionLike';
-  }
-
+  // ⚠️ 2026-11-29 事故：下面这个「选项样文字」兜底曾把页面上的
+  // 「正确」「错误」直接当成答案输出，导致悬浮窗显示「答案：正确」，
+  // 而正确答案是「错误」（判断题），用户照它选就答错了。
+  //
+  // 根因：判断题的**卷面选项本身就是「正确」「错误」**，屏幕上随时可见。
+  // 任何「找一行含正确/错误且不长」的规则都无法区分
+  //   「App 标注的答案」  与  「卷面选项文字」
+  // 这两者在文本上完全一样。猜错的代价是给出**相反**的答案。
+  //
+  // 所以：结构化答案为空时，宁可说「待核对」也不能从选项样文字里猜。
+  // 唯一可信的信号是显式标注（上面 `line.startsWith('答案')` 那条）。
+  //
+  // 保留「A. 选项内容」形式（有字母前缀，是卷面选项而非答案标注）
+  // 也不作为答案 —— 那只是把某个选项念一遍，同样会误导。
   final fallback = lines.firstWhere(
     (line) =>
         !line.startsWith('匹配题目') &&
@@ -71,8 +74,39 @@ String _overlayTextForAnswer(QuizAnswer answer) {
     orElse: () => '',
   );
   if (fallback.isEmpty) return '答案待核对';
+  // 纯卷面选项词（判断题的「正确」「错误」）绝不能当答案 ——
+  // 屏幕上它们既是选项也是答案，文本上无法区分，猜错就是相反答案。
+  if (_bareOptionWords.contains(fallback.replaceAll(RegExp(r'[\s.。]'), ''))) {
+    return '答案待核对';
+  }
+  // 整段详情（多行粘连、含页面结构词）也不能当答案念给用户。
+  if (fallback.length > 40 ||
+      _analysisChromeWords.any((w) => fallback.contains(w))) {
+    return '答案待核对';
+  }
   return fallback.startsWith('答案') ? fallback : '答案：$fallback';
 }
+
+/// 判断题的**卷面选项原文**。它们出现在屏幕上时既可能是选项、
+/// 也可能被 App 标成答案，纯文本无法区分 —— 因此一律不当答案输出。
+const Set<String> _bareOptionWords = <String>{'正确', '错误', '对', '错', '是', '否'};
+
+/// 题目 App 解析页/技巧页的结构词。命中即说明这段文本不是答案，
+/// 是页面 chrome（「本题技巧」「试题详解」「视频讲解」等）。
+///
+/// 2026-11-29 真机采集文本实证：
+///   「本题技巧 初领驾照，实习期12个月，车. - 试题详解 有问题」
+/// 这整段曾被当作答案显示在悬浮窗上。
+const List<String> _analysisChromeWords = <String>[
+  '本题技巧',
+  '试题详解',
+  '视频讲解',
+  '速记口诀',
+  '查看完整',
+  '您选择',
+  '收藏',
+  '答题卡',
+];
 
 String _formatResultForOverlay(QuizResult result) {
   if (result.isSuccess) {

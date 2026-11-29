@@ -245,11 +245,6 @@ class QuizEngine {
   QuizVisualOnlyStems? _visualOnlyStems;
   bool _visualOnlyStemsComputed = false;
 
-  /// 本次搜索是否因「已知必看图」而跳过了本地匹配。
-  /// `search()` 据此在**没有 AI 兜底**时仍然返回「拒绝作答」而不是
-  /// 「未命中」—— 否则用户会以为题库缺题，而实际是库里有矛盾答案。
-  bool _lastSkippedAsVisualOnly = false;
-
   /// 题库更新后调用，让下次搜题重算看图题集合。
   void invalidateVisualOnlyStems() {
     _visualOnlyStems = null;
@@ -299,7 +294,6 @@ class QuizEngine {
       try {
         _lastStemExplosionCount = 0;
         _lastTiedAnswers = const [];
-        _lastSkippedAsVisualOnly = false;
         final bankResult = await _searchBank(
           trimmed,
           probeOptions: probeOptions,
@@ -441,7 +435,6 @@ class QuizEngine {
             '—— 已知多答案无题图，不端候选',
         level: LogLevel.info,
       );
-      _lastSkippedAsVisualOnly = true;
       _lastStemExplosionCount = 0;
       // 记下「题库有这题」：不能返回空列表了事，否则 search() 会把
       // 它当成「未命中」，用户看到的是「题库没有」，反而更误导。

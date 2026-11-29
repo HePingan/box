@@ -901,6 +901,14 @@ class QuizPluginEntry {
   @visibleForTesting
   static bool debugMissPaintBlocked(String fingerprint) => _missPaintBlocked(fingerprint);
 
+  /// 单测接缝：暴露悬浮窗答案正文的生成结果。
+  ///
+  /// 2026-11-29 事故（悬浮窗显示「答案：正确」，实际正确答案是「错误」）
+  /// 必须能被单测锁住，否则同类问题会在改兜底逻辑时静默复发。
+  @visibleForTesting
+  static String debugOverlayTextForAnswer(QuizAnswer answer) =>
+      _overlayTextForAnswer(answer);
+
   /// 单测接缝：模拟一次读屏命中。
   @visibleForTesting
   static void debugMarkVisionHit(String fingerprint) => _markVisionHit(fingerprint);
@@ -1136,7 +1144,34 @@ class QuizPluginEntry {
     String method,
   ) async {
     final captured = question.trim();
-    if (captured.isEmpty) return;
+    if (captured.isEmpty) {
+      // ⚠️ 2026-11-29 真机事故根因之一：这里原来是 `return;`
+      //    —— 读屏抓不到题干时**静默返回**，悬浮窗什么都不改，
+      //    于是继续显示**上一道题的答案**。
+      //
+      // 现场：用户在解析页翻到新题（已持有小型自动挡汽车驾驶证…增加
+      // 小型汽车准驾车型后的12个月为实习期），正确答案「错误」；
+      // 但悬浮窗还挂着上一题的「答案：正确」→ 用户照它选，答错。
+      //
+      // 空题必须**主动清掉旧答案**并说明原因，绝不能留着上题的答案冒充本题。
+      // 'searching' 状态在原生层会清空正文区，所以先推它再推说明。
+      QuizDiag.warn(
+        QuizDiagStage.result,
+        '读屏未取到题干：清掉旧答案，避免留下上一题的答案',
+        fields: {'method': method},
+      );
+      final config = await loadConfig();
+      await _pushOverlay(
+        question: '',
+        answers: '未读取到题目\n(当前屏幕可能停留在解析页/已答题页，'
+            '请翻到题目再试)',
+        displayMode: config.displayMode,
+        status: 'miss',
+        fingerprint: '',
+        answersList: const [],
+      );
+      return;
+    }
     final config = await loadConfig();
     if (!config.enabled && method != 'manualSearch') return;
     final denial = await PluginGate.denial(
@@ -1281,7 +1316,26 @@ class QuizPluginEntry {
     String? requestFingerprint,
   }) async {
     final captured = question.trim();
-    if (captured.isEmpty) return;
+    if (captured.isEmpty) {
+      // 同 _handleCapturedQuestion：空题不能静默返回，否则会留着上一题答案。
+      // 这里走 search 路径（试捕/手动），同样要清屏并说明。
+      QuizDiag.warn(
+        QuizDiagStage.result,
+        '搜索入口题干为空：清掉旧答案',
+        fields: {'opts': probeOptions.length},
+      );
+      final cfg = await loadConfig();
+      await _pushOverlay(
+        question: '',
+        answers: '未读取到题目\n(当前屏幕可能停留在解析页/已答题页，'
+            '请翻到题目再试)',
+        displayMode: cfg.displayMode,
+        status: 'miss',
+        fingerprint: '',
+        answersList: const [],
+      );
+      return;
+    }
     final fingerprint = requestFingerprint ?? _questionFingerprint(captured);
     if (fingerprint.isEmpty) return;
     var generation = requestGeneration;
