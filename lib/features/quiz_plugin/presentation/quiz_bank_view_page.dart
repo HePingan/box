@@ -10,6 +10,7 @@ import 'package:share_plus/share_plus.dart';
 import '../../../design_system/app_tokens.dart';
 
 import '../domain/quiz_bank.dart';
+import '../domain/quiz_item_issues.dart';
 import '../data/quiz_cloud_pull.dart';
 import '../data/quiz_cloud_push.dart';
 import '../data/quiz_cloud_sync.dart';
@@ -99,6 +100,13 @@ class _QuizBankViewPageState extends State<QuizBankViewPage>
   String? _coverageHint;
   String _originFilter = 'all'; // all | cloud | local | unpushed
   String _categoryFilter = ''; // empty = all
+  /// 问题筛查（P1）：'' = 不筛；否则只显示有该类问题的题。
+  /// 值：'outOfRange' | 'missingImage' | 'answerConflict' | 'emptyAnswer'
+  String _issueFilter = '';
+
+  /// id → 问题集合（无问题的题不在里面）。_load 后算一次，
+  /// 筛选和角标都读它，避免每次重建列表都重算全库。
+  Map<String, Set<QuizItemIssue>> _issues = const {};
 
   @override
   void initState() {
@@ -140,6 +148,8 @@ class _QuizBankViewPageState extends State<QuizBankViewPage>
     setState(() {
       _items = items;
       _selectedIds.removeWhere((id) => !items.any((e) => e.id == id));
+      // 问题筛查数据：全库算一次，筛选/角标/空状态文案都读它。
+      _issues = analyzeQuizIssues(items);
       _cloudStatusText =
           '云端：${status.lastSyncLabel} · ${status.lastSummary.isEmpty ? "点右上角云图标更新" : status.lastSummary}';
       _applyFilter();
@@ -250,6 +260,16 @@ class _QuizBankViewPageState extends State<QuizBankViewPage>
           .where((e) => e.category.trim() == _categoryFilter)
           .toList();
     }
+    // 问题筛查：只看命中该类问题的题
+    if (_issueFilter.isNotEmpty) {
+      final want = QuizItemIssue.values.firstWhere(
+        (e) => e.name == _issueFilter,
+        orElse: () => QuizItemIssue.outOfRange,
+      );
+      filtered = filtered
+          .where((e) => (_issues[e.id] ?? const <QuizItemIssue>{}).contains(want))
+          .toList();
+    }
     if (q.isNotEmpty) {
       filtered = filtered.where((e) {
         return e.question.toLowerCase().contains(q) ||
@@ -271,6 +291,18 @@ class _QuizBankViewPageState extends State<QuizBankViewPage>
     }
     final list = set.toList()..sort();
     return list;
+  }
+
+  /// 各类问题在**全库**的命中条数（不是当前筛选结果）。
+  /// 只返回 > 0 的，UI 据此决定显示哪些 chip。
+  Map<QuizItemIssue, int> _issueCounts() {
+    final counts = <QuizItemIssue, int>{};
+    for (final set in _issues.values) {
+      for (final issue in set) {
+        counts[issue] = (counts[issue] ?? 0) + 1;
+      }
+    }
+    return counts;
   }
 
   List<QuizBankItem> get _pushTargets {
@@ -1246,6 +1278,64 @@ class _QuizBankViewPageState extends State<QuizBankViewPage>
               ),
             ),
           ),
+          // ── 问题筛查（P1）────────────────────────────────────────
+          // 自检页只给数字（「答案越界 22」「会拒绝 35 组」），用户看完
+          // 不知道该改哪一条。这一行把问题变成可点的筛选项，
+          // 点一下就能看到具体是哪些题。只显示计数 > 0 的类别，
+          // 全库干净时整行不出现 —— 不给用户看没用的按钮。
+          Builder(
+            builder: (context) {
+              final counts = _issueCounts();
+              if (counts.isEmpty) return const SizedBox.shrink();
+              return Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.report_problem_outlined,
+                        size: 16,
+                        color: AppTokens.textSecondary,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '问题筛查',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: AppTokens.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      for (final issue in QuizItemIssue.values)
+                        if ((counts[issue] ?? 0) > 0) ...[
+                          FilterChip(
+                            label: Text('${issue.label} ${counts[issue]}'),
+                            selected: _issueFilter == issue.name,
+                            visualDensity: VisualDensity.compact,
+                            onSelected: (sel) {
+                              setState(
+                                () => _issueFilter = sel ? issue.name : '',
+                              );
+                              _applyFilter();
+                            },
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                      if (_issueFilter.isNotEmpty)
+                        TextButton(
+                          onPressed: () {
+                            setState(() => _issueFilter = '');
+                            _applyFilter();
+                          },
+                          child: const Text('清除'),
+                        ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
           Expanded(
             child: _filtered.isEmpty
                 ? const Center(child: Text('暂无题目，去录入页添加'))
@@ -1361,6 +1451,38 @@ class _QuizBankViewPageState extends State<QuizBankViewPage>
                                         ),
                                       ),
                                     ),
+                                    // 问题标记：让用户在列表里一眼看出这条题有什么毛病，
+                                    // 不用先点进详情。点标记等同于点该题的问题筛选项。
+                                    for (final issue in (_issues[item.id] ??
+                                        const <QuizItemIssue>{})) ...[
+                                      const SizedBox(width: 6),
+                                      GestureDetector(
+                                        onTap: () {
+                                          setState(
+                                            () => _issueFilter = issue.name,
+                                          );
+                                          _applyFilter();
+                                        },
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                            vertical: 2,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: Colors.amber.shade100,
+                                            borderRadius:
+                                                BorderRadius.circular(4),
+                                          ),
+                                          child: Text(
+                                            issue.label,
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              color: Colors.brown.shade800,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
                                   ],
                                 ),
                                 if ((item.imageUrl ?? '')
