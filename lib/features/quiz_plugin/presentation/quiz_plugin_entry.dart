@@ -209,6 +209,34 @@ class QuizPluginEntry {
   }
 
   // 原生交互
+  /// 无障碍服务诊断（开关 / 服务在跑 / 悬浮窗有无 / API 版本是否够截图）。
+  ///
+  /// 为什么需要这一格：真机 2026-11-29 自检页显示「无障碍服务：未启用」，
+  /// 但用户坚持开关是开的，而服务端从 09:00 起**零条** `POST /api/quiz/vision`。
+  /// 只回报一个布尔值，把「开关被系统关掉」和「服务被 ROM 杀掉」混成同一句话，
+  /// 用户去设置页看到开关是开的，就卡住了 —— 两种故障的处置完全不同。
+  static Future<Map<String, dynamic>> accessibilityDiagnostics() async {
+    try {
+      final raw = await _channel
+          .invokeMethod('accessibilityDiagnostics')
+          .timeout(QuizVisionTimeouts.channel, onTimeout: () => null);
+      if (raw is Map) return raw.map((k, v) => MapEntry(k.toString(), v));
+    } catch (_) {}
+    // 通道不可用（旧版本原生侧 / 非安卓）：至少把 Dart 侧能问到的那个值给出来。
+    return {'enabled': await isAccessibilityEnabled()};
+  }
+
+  /// 手动 AI 读屏在「题干解析为空」时使用的**屏幕哨兵指纹**。
+  ///
+  /// 为什么需要它：读屏走「截图 → 大模型」，与题库检索的题干指纹无关；
+  /// 但请求版本控制（[_isCurrentRequest] / [_acceptVisionResult]）要靠指纹
+  /// 判「这次结果还算不算当前这题」。题干为空时若无指纹，整条链路被静默掐断
+  /// （2026-11-29 真机：点了 AI 按钮界面毫无变化，服务端零请求）。
+  ///
+  /// 取值约束：必须能被 [QuizSearchPolicy.stemFingerprint] 原样保留
+  /// （不含空格、可直接小写比较），且**不可能与真实题干撞车**。
+  static const String _manualVisionFallbackFingerprint = '__vision_no_stem__';
+
   static Future<bool> isAccessibilityEnabled() async {
     try {
       return await _channel
@@ -1498,6 +1526,14 @@ class QuizPluginEntry {
     if (err.isEmpty) {
       // 用户 2026-09-13 诉求：「搜不出这道题时，加入提示请点击大模型按钮进行联网搜题」。
       // 只说「未搜到」用户不知道下一步做什么，必须指路到 AI 按钮。
+      //
+      // 2026-11-29：如果上一轮读屏确实跑过并失败，把**具体原因**带出来 ——
+      // 否则用户看到的永远是同一句「未搜到」，无法判断是权限问题还是网络问题。
+      final last = lastVisionFailure;
+      if (last.isNotEmpty) {
+        return '未搜到答案。上次 AI 读屏失败原因：$last\n'
+            '可点右上角紫色 AI 按钮重试；若持续失败请到「答题助手 → 自检」复制结论。';
+      }
       return visionMissHint(isVisionRunning: false);
     }
     return 'AI 读屏未成功：$err\n可稍后重试，或点右上角紫色 AI 按钮联网搜题。';
@@ -1530,13 +1566,30 @@ class QuizPluginEntry {
     List<String> probeOptions = const [],
   }) async {
     final captured = question.trim();
-    if (captured.isEmpty) return;
+    // ⚠️ 2026-11-29 真机事故：这里原来是 `if (captured.isEmpty) return;`
+    // —— 用户点了 AI 按钮，界面上**什么都不会变**，看起来就是「没反应」。
+    // 空题干的真实来源是解析器没抓到题干（自检日志 PARSE qLen=0，rawLines=3
+    // 全是「做题进度 1/100题 倒计时 44:50 继续答题」这类界面文字）。
+    // 读屏本身**不需要题干**（它把截图交给大模型读），所以这里不该直接放弃：
+    // 题干空 = 无题可搜的判据只对「题库检索」成立，对读屏不成立。
+    // 现在：空题干也照常发起读屏，只把「空」这件事写进日志与过程区。
+    if (captured.isEmpty) {
+      QuizDiag.warn(QuizDiagStage.result, 'AI 读屏：题干为空（解析器没抓到题干），改走纯截图读屏', fields: {
+        'qLen': 0,
+      });
+      AiProcessBridge.push('① 题干为空（解析器未抓到题干）\n② 改走整屏截图读屏');
+    }
     final config = await loadConfig();
     if (!visionFallbackEnabled(config)) {
       // 此处 `fingerprint` 还没算（在下面的版本控制段），用本次题干即时算一个：
       // 守卫只关心「是不是同一道题」，这里本来就还没上屏任何答案，算出来也不会误拦。
+      //
+      // 2026-11-29：这条分支也要记账 —— 只弹一句提示而不留结论时，
+      // 用户贴出自检报告我仍然看不出「上次是开关没开」，
+      // 会误判成截图/凭证问题去查错方向。
+      _recordVisionFailure('未开启「允许外部网络搜题」（设置 → 答题插件）');
       await _pushMiss(
-        question: captured,
+        question: captured.isEmpty ? '未读取到题目' : captured,
         answers: '请在「设置 → 答题插件 → 允许外部网络搜题」中开启后重试。',
         config: config,
         fingerprint: _questionFingerprint(captured),
@@ -1548,8 +1601,21 @@ class QuizPluginEntry {
     // 走 _runSearch 的 generation 分支（传 requestGeneration: null），
     // 由它负责切题失效缓存 / 重置来源排名 / 递增 _searchGeneration。
     _activeQuestionFingerprint = _questionFingerprint(captured);
-    final fingerprint = _activeQuestionFingerprint;
-    if (fingerprint.isEmpty) return;
+    var fingerprint = _activeQuestionFingerprint;
+    if (fingerprint.isEmpty) {
+      // ⚠️ 2026-11-29：这里原来 `if (fingerprint.isEmpty) return;` —— 题干解析
+      // 不出来时（自检日志 qLen=0）整条 AI 读屏被静默掐断，用户点了按钮看不到
+      // 任何变化。读屏是**截图 + 大模型**，根本不需要题库指纹；指纹只用来做
+      // 「这次结果还算不算当前这题」的归属校验。给不了真实指纹时用一个
+      // 稳定哨兵，让归属校验仍然成立（同一屏的连续手动读屏视为同一题）。
+      fingerprint = _manualVisionFallbackFingerprint;
+      _activeQuestionFingerprint = fingerprint;
+      QuizDiag.warn(
+        QuizDiagStage.result,
+        'AI 读屏：题干解析为空，改用屏幕哨兵指纹（读屏不依赖题干）',
+        fields: {'fp': fingerprint},
+      );
+    }
     invalidateImageRegionHashCache();
     _searchPolicy.resetForNewQuestion();
     _searchGeneration++;
@@ -1805,6 +1871,17 @@ class QuizPluginEntry {
   /// 读屏流程当前阶段（只为「卡住时说清卡在哪」；会出现在用户能看到的提示里）。
   static String visionPhase = '准备';
 
+  /// 上一次读屏**为什么没出结果**（人话，不含令牌）。空串 = 还没跑过或上次成功。
+  ///
+  /// 2026-11-29 真机教训：自检报告里只有「当前阶段：准备」「读屏额度：未知」，
+  /// 用户贴出来我仍然判断不了「点了 AI 没反应」是卡在截图、凭证、还是压根没发起。
+  /// 阶段会在流程结束时归零（那是「现在在干什么」的快照），所以**必须另存一份
+  /// 上次失败的原因**，否则报告里永远看不出上一轮死在哪。
+  static String lastVisionFailure = '';
+
+  /// 上次读屏的最终去向：''（未跑过）/ 失败阶段名 / 'ok'。
+  static String lastVisionOutcome = '';
+
   /// 整个读屏流程的兜底上限（**与具体实现无关**的那层保障）。
   ///
   /// 2026-10-01 真机事故：点 AI 后既不出发请求、也不报错 —— 用户看到的就是「没反应」。
@@ -1902,8 +1979,13 @@ class QuizPluginEntry {
     // 检索中」来回跳（看起来就是闪），而且白烧一次付费调用。
     final stemKey = QuizSearchPolicy.stemFingerprint(requestFingerprint);
     if (stemKey.isNotEmpty && _visionInFlightStem == stemKey) {
-      QuizDiag.log(QuizDiagStage.result, '读屏跳过：同题已有一条请求在飞',
+      QuizDiag.warn(QuizDiagStage.result, '读屏跳过：同题已有一条请求在飞',
           fields: {'manual': manual});
+      // 手动点击撞上在飞请求时，用户必须看到「为什么没有新动作」，
+      // 而不是以为按钮失灵又去反复点。
+      if (manual) {
+        _recordVisionFailure('已有一次读屏正在进行（同一屏），请等它出结果');
+      }
       return null;
     }
     if (stemKey.isNotEmpty) _visionInFlightStem = stemKey;
@@ -1927,6 +2009,7 @@ class QuizPluginEntry {
           'manual': manual,
         },
       );
+      _recordVisionFailure('流程超时（卡在：$visionPhase）');
       if (!manual) return null;
       return QuizResult(
         question: hintQuestion.trim(),
@@ -1945,6 +2028,16 @@ class QuizPluginEntry {
     }
   }
 
+  /// 记下「这次读屏为什么没出结果」，供自检页与失败文案使用。
+  ///
+  /// 与 [visionPhase] 的分工：阶段是**进行中**的快照、结束即归零；
+  /// 这里是**历史**结论，跨多次点击保留，直到下一次成功或新的失败覆盖。
+  static void _recordVisionFailure(String reason) {
+    lastVisionFailure = reason;
+    lastVisionOutcome = '失败';
+    QuizDiag.warn(QuizDiagStage.result, '读屏未出结果：$reason');
+  }
+
   /// [_tryVisionFallback] 的实现体（超时兜底由 [_tryVisionFallback] 负责）。
   static Future<QuizResult?> _runVisionFallback(
     QuizConfig config,
@@ -1955,8 +2048,14 @@ class QuizPluginEntry {
     bool manual = false,
     bool bypassRepeatCooldown = false,
   }) async {
-    if (!visionFallbackEnabled(config)) return null;
-    if (!_isCurrentRequest(requestGeneration, requestFingerprint)) return null;
+    if (!visionFallbackEnabled(config)) {
+      _recordVisionFailure('未开启「允许外部网络搜题」（设置 → 答题插件）');
+      return null;
+    }
+    if (!_isCurrentRequest(requestGeneration, requestFingerprint)) {
+      _recordVisionFailure('已切题，本次读屏作废');
+      return null;
+    }
 
     // A1（2026-10-01）：自动路径不把界面文字当题发付费请求；手动点 AI 一律放行。
     final gateAt = DateTime.now();
@@ -2016,7 +2115,10 @@ class QuizPluginEntry {
       retryIfQuickNull: manual,
       extraAttempts: manual ? 3 : 1,
     );
-    if (!_isCurrentRequest(requestGeneration, requestFingerprint)) return null;
+    if (!_isCurrentRequest(requestGeneration, requestFingerprint)) {
+      _recordVisionFailure('截图后被判定已切题，作废');
+      return null;
+    }
     if (bytes == null || bytes.isEmpty) {
       QuizDiag.warn(
         QuizDiagStage.result,
@@ -2027,6 +2129,11 @@ class QuizPluginEntry {
           // 手动档已补试 3 次仍空 ⇒ 不是偶发竞争，需要看原生 takeScreenshot 日志。
           'retried': manual ? 3 : 1,
         },
+      );
+      _recordVisionFailure(
+        _lastCaptureTimedOut
+            ? '截图无响应（原生通道超时）'
+            : '系统未返回截图（无障碍服务可能被系统关闭，或 API < 30）',
       );
       // 手动点 AI 读屏时不能悄悄退化成「未搜到答案，点右上角紫色 AI 按钮」——
       // 那会引导用户去点一个必然再次失败的按钮（真机就是这么坏掉的）。
@@ -2046,7 +2153,10 @@ class QuizPluginEntry {
     // 解析不出凭证时**如实报错**（内置 key 已删除，不再有任何兜底直连）。
     visionPhase = '读凭证';
     final endpoint = await quizVisionCredentialResolver.resolve(config);
-    if (!_isCurrentRequest(requestGeneration, requestFingerprint)) return null;
+    if (!_isCurrentRequest(requestGeneration, requestFingerprint)) {
+      _recordVisionFailure('解析凭证后被判定已切题，作废');
+      return null;
+    }
     QuizDiag.log(
       QuizDiagStage.result,
       '读屏凭证模式',
@@ -2064,6 +2174,7 @@ class QuizPluginEntry {
         '读屏凭证不可用',
         fields: {'why': endpoint.errorMessage},
       );
+      _recordVisionFailure('读屏凭证不可用：${endpoint.errorMessage}');
       return QuizResult(
         question: hintQuestion.trim(),
         error: endpoint.errorMessage,
@@ -2104,6 +2215,7 @@ class QuizPluginEntry {
     if (!_acceptVisionResult(requestGeneration, requestFingerprint)) {
       _discardedVisionStem =
           QuizSearchPolicy.stemFingerprint(requestFingerprint);
+      _recordVisionFailure('读屏答案已拿到，但题干已换，本次作废');
       return null;
     }
     if (!result.isSuccess) {
@@ -2120,6 +2232,7 @@ class QuizPluginEntry {
       }
       QuizDiag.warn(QuizDiagStage.result, '读屏未产出结果',
           fields: {'err': result.error ?? '-'});
+      _recordVisionFailure('模型未给出答案：${result.error ?? "上游未返回可解析结果"}');
     } else {
       // 命中静默回流（用户 2026-09-13 拍板）：
       //   截图 + 识别信息留档；conf>=0.9 且选项齐全且已登录才静默上报待审核区。
@@ -2141,6 +2254,9 @@ class QuizPluginEntry {
       ));
     }
     _lastVisionOk = true;
+    // 成功即清掉上一轮的失败记账，免得自检页把旧故障挂在新结果上。
+    lastVisionFailure = '';
+    lastVisionOutcome = 'ok';
     return result;
   }
 

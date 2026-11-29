@@ -236,6 +236,12 @@ class MainActivity : FlutterActivity() {
                 "isAccessibilityEnabled" -> {
                     result.success(isAccessibilityServiceEnabled())
                 }
+                // 无障碍「开关」与「服务在跑」是两件事，分开如实回报。
+                // 真机 2026-11-29：自检页第一格显示「未启用」而用户坚称开关是开的，
+                // 单看一个布尔值无法区分「开关被系统关了」与「服务被 ROM 杀掉了」。
+                "accessibilityDiagnostics" -> {
+                    result.success(accessibilityDiagnostics())
+                }
                 "requestAccessibility" -> {
                     openAccessibilitySettings()
                     result.success(true)
@@ -763,6 +769,26 @@ class MainActivity : FlutterActivity() {
             }
         }
     }
+
+    /**
+     * 无障碍服务「开关已打开」与「进程真的活着」是两件事。
+     *
+     * 2026-11-29 真机自检的坑：第一格显示「未启用」，可悬浮窗当时明明没有、
+     * 「悬浮窗可见」也是否 —— 只看开关值会把两种完全不同的故障混成一句
+     * 「未启用」，用户去无障碍设置里看到开关是开的，就不知道下一步该做什么。
+     *
+     * 返回三个独立事实：
+     *   - enabled：系统设置里的开关值（用户视角的「我开了」）；
+     *   - running：服务进程真的在跑（isRunning()，截图/读屏的唯一前提）；
+     *   - apiLevelOk：takeScreenshot 需要 API 30+，低版本读屏永远拿不到图。
+     */
+    private fun accessibilityDiagnostics(): Map<String, Any> = mapOf(
+        "enabled" to isAccessibilityServiceEnabled(),
+        "running" to QuizAccessibilityService.isRunning(),
+        "overlayView" to QuizAccessibilityService.hasOverlayView(),
+        "apiLevelOk" to (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R),
+        "apiLevel" to Build.VERSION.SDK_INT,
+    )
 
     private fun isAccessibilityServiceEnabled(): Boolean {
         val service = "${packageName}/top.hpa888.box.QuizAccessibilityService"

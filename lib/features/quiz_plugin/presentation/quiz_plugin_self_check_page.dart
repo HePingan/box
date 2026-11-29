@@ -119,9 +119,9 @@ class _QuizPluginSelfCheckPageState extends State<QuizPluginSelfCheckPage> {
       } catch (_) {
         status['App 版本'] = '读取失败';
       }
-      status['无障碍服务'] = await QuizPluginEntry.isAccessibilityEnabled()
-          ? '已启用'
-          : '未启用 —— 读屏拿不到截图，请到「设置 → 无障碍」开启「答题助手」';
+      // 无障碍那一格在下方用 accessibilityDiagnostics 一次性写全
+      // （开关值 / 服务是否真在跑 / API 版本够不够截图），这里不再单写，
+      // 免得同一个键被两处覆盖、后写的把「服务没在跑」冲掉。
     } catch (_) {
       status['无障碍服务'] = '检测失败';
     }
@@ -148,6 +148,32 @@ class _QuizPluginSelfCheckPageState extends State<QuizPluginSelfCheckPage> {
     status['凭证模式'] =
         _lastCredentialMode ?? '未检测（点下面的「检测凭证」，会真实取用一次）';
     status['当前阶段'] = QuizPluginEntry.visionPhase;
+    // 2026-11-29 真机教训：报告里「当前阶段」永远是「准备/空闲」，据此无法
+    // 判断上一次点 AI 死在哪一步。这一格是**上一轮结论**，跨点击保留。
+    status['上次读屏结果'] = QuizPluginEntry.lastVisionOutcome.isEmpty
+        ? '还没跑过读屏'
+        : QuizPluginEntry.lastVisionFailure.isEmpty
+        ? '成功'
+        : '失败 —— ${QuizPluginEntry.lastVisionFailure}';
+    // 无障碍「开关」与「服务在跑」分开说：两种故障的处置完全不同
+    // （一个去设置里打开，一个是被 ROM 杀掉后台进程要放行自启动/后台运行）。
+    try {
+      final a11y = await QuizPluginEntry.accessibilityDiagnostics();
+      final enabled = a11y['enabled'] == true;
+      final running = a11y['running'] == true;
+      final apiLevelOk = a11y['apiLevelOk'];
+      status['无障碍服务'] = enabled
+          ? (running ? '已启用且服务在运行' : '开关已开，但服务进程没在跑'
+              '（被系统清理了：放行自启动/后台运行后重开 App）')
+          : '未启用 —— 读屏拿不到截图，请到「设置 → 无障碍」开启「答题助手」';
+      if (apiLevelOk == false) {
+        status['截图能力'] =
+            '系统 API ${a11y['apiLevel']} < 30，takeScreenshot 不可用，'
+            '这台机器上 AI 读屏无法工作';
+      }
+    } catch (_) {
+      // 诊断通道拿不到时保留上面 isAccessibilityEnabled 的结果，不整页失败。
+    }
     // P3-7（2026-11-18）：主动拉后台**生效**配置 —— 后台换过模型后，本地配置页
     // 仍然显示旧值，排查时会被自己的界面骗。
     // ⚠️ 只用本机已有凭证（peek），不签发设备令牌：签发是每 IP 每天 5 次，
