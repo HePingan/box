@@ -201,6 +201,14 @@ class QuizEngine {
   /// `search()` 在调用后立即读取并转化为对用户可见的提示。
   int _lastStemExplosionCount = 0;
 
+  /// `_searchBank` 的 out 参数：本次因「并列最高分且答案互斥、无题图证据」
+  /// 而拒绝作答时，把那几个互斥答案记下来。
+  ///
+  /// 与 [_lastStemExplosionCount] 的区别：候选爆炸是「同题干有几十上百条」，
+  /// 这里是「只有 2~3 条但**选项集逐字相同、答案不同**」——用户看到的题目
+  /// 完全一样，答案却相反，靠条数阈值拦不住（见 _searchBank 内的注释）。
+  List<String> _lastTiedAnswers = const [];
+
   Future<QuizResult> search(
     String question, {
     bool forceExternalSearch = false,
@@ -220,11 +228,27 @@ class QuizEngine {
     if (config.bankEnabled) {
       try {
         _lastStemExplosionCount = 0;
+        _lastTiedAnswers = const [];
         final bankResult = await _searchBank(
           trimmed,
           probeOptions: probeOptions,
           imagePerceptualHash: imagePerceptualHash,
         );
+        if (_lastTiedAnswers.isNotEmpty) {
+          // 同题干 + 同选项集 + 答案互斥 + 题库无题图：两条候选得分完全并列，
+          // 端出任一条都是 50% 概率给错。真库实证 40 组 / 86 条（2026-11-29）。
+          // 与「候选爆炸」分开描述，因为用户看到的题只有 2 条，说「同题干 N 条」
+          // 会让他以为是题库版本冲突。
+          return QuizResult(
+            question: question,
+            error: '该题在题库中有 ${_lastTiedAnswers.length} 种互斥答案'
+                '（题干与选项完全相同，题库未存题图，无法区分），请对照题图作答',
+            elapsedMs: stopwatch.elapsedMilliseconds,
+            source: '本地题库',
+            stemExplosion: true,
+            stemExplosionCount: _lastStemExplosionCount,
+          );
+        }
         if (_lastStemExplosionCount > 0) {
           // 同题干候选爆炸：题干无区分度（如题库中「这个标志是何含义？」独占 243 条、
           // 220 种互斥答案），此时任何候选都是随机误导，必须显式告诉用户看图作答。
@@ -663,6 +687,80 @@ class QuizEngine {
     }
     final noUniqueWinner = topAnswers.length > 1;
     final weakOptions = scored.first.oScore < stemExplosionMinOptionScore;
+
+    // ── 并列最高分且答案互斥、且没有任何题图证据 → 拒绝作答 ──
+    //
+    // 2026-11-29 真库实证：published 3525 题里，**题干与选项集逐字相同、
+    // 但答案互斥**的共 40 组 / 86 条。典型：
+    //   「这个标志是什么含义？」
+    //   选项 ['前方是十字路口','前方路口不能右转','前方路口不能左转','前方路口不能直行']
+    //     → 一条答案「不能左转」、一条「不能直行」
+    //   「机动车仪表板上如图所示指示灯亮，提示右侧车门未关闭。」
+    //     → 一条「正确」、一条「错误」
+    //
+    // 根因：图形题 931 条（26.4%）里只有 6 条真的带题图。图片不同的题被剥掉
+    // 题图后，只剩同一句问句 + 同一组选项 —— 题干与选项两个维度同时失效，
+    // 两条候选得分**完全并列**，答案是靠排序的偶然先后决定的 ⇒ 50% 概率给错。
+    //
+    // 旧的 stemExplosion 护栏要求 `scored.length >= 8`，这些组只有 2~3 条，
+    // 永远够不到阈值。真正该看的判据是「**分不出唯一赢家**」——代码注释里
+    // 早就写了 `noUniqueWinner`，却和条数用 `&&` 连在一起，导致候选少时失效。
+    //
+    // 为什么这里不误伤「多候选确认」这个合法场景（见
+    // test/quiz_engine_final_candidate_hint_test.dart）：那种题的候选**都带
+    // `imageRegionHash`**，题库有题图、用户能对照题图判断该选哪个。
+    //
+    // 为什么要额外要求「选项集逐字相同」（见 test/quiz_engine_options_match_test.dart）：
+    // 题库里同一题干常存着**不同题型/不同变体**，例如
+    //   「驾驶这种机动车上路行驶属于什么行为?」
+    //     一条选项 [违规,违章,违法,犯罪] → 违法行为   （单选）
+    //     一条选项 [正确,错误]          → 正确        （判断）
+    // 这两条答案不同但**并不矛盾**，且卷面选项能直接分辨（拿到 4 个选项就
+    // 只可能对应单选那条）。此时拒绝作答是过度拦截。
+    // 真正的病态场景是：选项集**逐字相同**、答案却相反 —— 用户看到的四个
+    // 选项一模一样，答案却是「不能左转」vs「不能直行」，那才是无从判断。
+    if (noUniqueWinner && !hasProbeImageHash) {
+      final tiedOptions = scored
+          .where((c) => topScore - c.score < stemExplosionMinWinGap)
+          .toList();
+      final hasAnyImageEvidence = tiedOptions.any(
+        (c) => _isValidDHash(c.item.imageRegionHash),
+      );
+      final optionSets = tiedOptions
+          .map((c) => (c.item.options
+              .map(QuizBankTextNormalizer.normalizeOption)
+              .where((o) => o.isNotEmpty)
+              .toList()
+            ..sort())
+              .join('|'))
+          .toSet();
+      final sameOptionSet = optionSets.length == 1;
+      if (!hasAnyImageEvidence && sameOptionSet) {
+        QuizDiag.warn(
+          QuizDiagStage.match,
+          '拒绝：并列最高分 + 选项集相同 + 答案互斥 + 无题图证据',
+          fields: {
+            'cand': scored.length,
+            'tied': tiedOptions.length,
+            'topScore': topScore,
+            'tieAnswers': topAnswers.length,
+            'probeOpts': probeOptNorm.length,
+            'sameOptSet': sameOptionSet,
+          },
+        );
+        AppLogger.instance.logTo(
+          LogChannel.quiz,
+          'MATCH REJECT tiedAnswers cand=${scored.length} '
+              'tied=${tiedOptions.length} topScore=$topScore '
+              'tieAnswers=${topAnswers.length} '
+              '—— 同题干同选项多答案、题库无题图，无法区分',
+          level: LogLevel.warn,
+        );
+        _lastStemExplosionCount = scored.length;
+        _lastTiedAnswers = topAnswers.toList();
+        return const [];
+      }
+    }
 
     if (scored.length >= stemExplosionThreshold &&
         (weakOptions || noUniqueWinner) &&
