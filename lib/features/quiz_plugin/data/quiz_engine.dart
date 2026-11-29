@@ -436,14 +436,26 @@ class QuizEngine {
         level: LogLevel.info,
       );
       _lastStemExplosionCount = 0;
-      // 记下「题库有这题」：不能返回空列表了事，否则 search() 会把
-      // 它当成「未命中」，用户看到的是「题库没有」，反而更误导。
-      final cands = QuizBankCache.instance.candidatesFor(hay);
-      final answers = <String>{
-        for (final c in cands)
-          if (c.correctAnswer.trim().isNotEmpty) c.correctAnswer.trim(),
-      };
-      _lastTiedAnswers = answers.toList();
+      // ⚠️ 2026-11-29 修正：这里**不能**用 candidatesFor() 的模糊召回结果充数。
+      //
+      // 上一版在此处把所有召回候选的答案都塞进 _lastTiedAnswers，
+      // 结果真机 16:54 现场被误报成「该题在题库中有 2 种互斥答案」——
+      // 而实际上题库里只有一条答案「错误」的题，另一条是题干完全不同的
+      // 「5次」题（模糊召回带上来的）。用户看到「2 种互斥答案」只会更困惑。
+      //
+      // 正确做法：只认「题干 + 选项集逐字相同」的同组答案，那才是真矛盾。
+      // 这里既然已确认是看图题（QuizVisualOnlyStems 就是这么算出来的），
+      // 直接从同一判据取答案集合即可。
+      final stemKey = QuizBankQualitySummary.normalizeStem(searchQuestion);
+      final tied = <String>{};
+      for (final c in QuizBankCache.instance.candidatesFor(hay)) {
+        if (QuizBankQualitySummary.normalizeStem(c.question) != stemKey) {
+          continue;
+        }
+        final a = c.correctAnswer.trim();
+        if (a.isNotEmpty) tied.add(a);
+      }
+      _lastTiedAnswers = tied.toList();
       return null;
     }
 
@@ -489,6 +501,10 @@ class QuizEngine {
     final probeImageLike = _isImageLikeOptionSet(effectiveOptions);
     final probeTextLike = _isTextLikeOptionSet(effectiveOptions);
 
+    // 卷面是否判断题：选项就是「正确/错误」（识别两字对的封闭形态）。
+    // 判断题的答案空间只有这两个值，可用来硬性排除串到其他题型的命中。
+    final probeJudgement = _isJudgementOptionSet(effectiveOptions);
+
     // ① 题干优先；试捕选项完整时允许作为“召回救援”，避免 OCR 半题漏掉题库原题。
     final byQuestion =
         <({QuizBankItem item, int qScore, int recallOptionScore})>[];
@@ -511,6 +527,35 @@ class QuizEngine {
           _optionShapeConflict(probeImageLike, probeTextLike, item.options)) {
         continue;
       }
+
+      // ⚠️ 2026-11-29 事故（文字题也被匹配错）：**卷面是判断题时，
+      //    绝不能匹配到答案不在「正确/错误」里的题**。
+      //
+      // 真机实证（用户截图 16:54/16:55 两连）：
+      //   卷面：「夜间在道路上会车时，应在距离对向来车150米内将远光灯改为近光灯。」
+      //         A 正确 / B 错误
+      //   题库无此原题，最相似的是**问答题**：
+      //         「夜间在道路上会车时，距离对向来车多远将远光灯改用近光灯？」
+      //         答案 = 「150米以外」（dice 0.644）
+      //   于是悬浮窗把「150米以外」当成判断题候选端出来 —— 它根本不在
+      //   A/B 选项里，用户看到的是一句无法作答的话。
+      //
+      // 判断题只有两个选项，答案空间是封闭的。任何答案不落在卷面选项集里的
+      // 命中，都是**串到了题型不同的题上**，必须在这一步就排除，
+      // 而不是等到展示层再兜。
+      if (probeJudgement && !_answerFitsProbeOptions(item, effectiveOptions)) {
+        QuizDiag.log(
+          QuizDiagStage.match,
+          '丢弃：判断题卷面命中非判断答案（题型串台）',
+          fields: {
+            'qid': item.id,
+            'ans': item.correctAnswer,
+            'q': qScore,
+          },
+        );
+        continue;
+      }
+
       // 常规题干门槛 60；选项高度一致时允许题干最低 35 分入围，交给后续决胜。
       if (qScore >= 60 || (qScore >= 35 && recallOptionScore >= 90)) {
         byQuestion.add((
@@ -987,18 +1032,58 @@ class QuizEngine {
     // 配置的 bankMaxMatches 可限制常规匹配数量；但视觉/文字未收敛时，
     // 绝不能把多个真实竞争答案再截成第一条，否则悬浮窗会把排序结果误作
     // 确定答案。至少返回两条不同答案以触发确认态。
-    final competingAnswerCount = selected
-        .map(
-          (entry) =>
-              QuizBankTextNormalizer.normalizeOption(entry.item.correctAnswer),
-        )
-        .where((answer) => answer.isNotEmpty)
-        .toSet()
-        .length;
-    final effectiveLimit = competingAnswerCount > 1
+    //
+    // ⚠️ 2026-11-29 事故修正：**「明显领先」时不能因为「答案不同」就强行凑两条**。
+    //
+    // 真机 16:54（用户原话：「文字题也有应该是唯一的吧，这里还显示两个答案或一个」）：
+    //   卷面：「在驾驶技能准考证明有效期内，科目二和科目三道路驾驶技能考试的
+    //          预约次数合计不得超过5次。」A 正确 / B 错误
+    //   命中：
+    //     q_F6ZOKk3MfydO 置信度 0.99  答案「错误」 ← 正确
+    //     q_TeLSkzXSRjNY 置信度 0.91  答案「正确」 ← 另一道题（可预约5次科目二）
+    //   两条都端出去 ⇒ 用户看到「请人工确认 / 候选1：错误」，
+    //   明明题库有确定答案却要他猜。
+    //
+    // 0.99 对 0.91 看起来接近，但那是**选项分把两条拉平了**（都是判断题选项
+    // 全对，oScore 都满分）。真正该看的是第一名是否已经足够确定：
+    //   · 置信度 ≥ 0.95 且比第二名高出 ≥ 0.05 → 直接给第一名
+    //   · 否则才保留多条让用户确认
+    // 这既保住了「真并列必须确认」的初衷，又不再把有定论的题说成两可。
+    final sortedByScore = [...selected]..sort((a, b) => b.score.compareTo(a.score));
+    final lead = sortedByScore.length > 1
+        ? sortedByScore.first.score - sortedByScore[1].score
+        : 100;
+    final decisiveWinner = sortedByScore.isNotEmpty &&
+        sortedByScore.first.score >= 95 &&
+        lead >= 5;
+    final competingAnswerCount = decisiveWinner
+        ? 1
+        : selected
+            .map(
+              (entry) => QuizBankTextNormalizer.normalizeOption(
+                entry.item.correctAnswer,
+              ),
+            )
+            .where((answer) => answer.isNotEmpty)
+            .toSet()
+            .length;
+    final effectiveLimit = decisiveWinner
+        ? 1
+        : competingAnswerCount > 1
         ? max(config.bankMaxMatches, 2)
         : config.bankMaxMatches;
     final top = selected.take(effectiveLimit).toList();
+    if (decisiveWinner) {
+      QuizDiag.log(
+        QuizDiagStage.match,
+        '确定答案：第一名明显领先，不再要求人工确认',
+        fields: {
+          'best': sortedByScore.first.score,
+          'second': sortedByScore.length > 1 ? sortedByScore[1].score : '-',
+          'lead': lead,
+        },
+      );
+    }
     if (top.isEmpty || (top.first.qScore < 60 && top.first.oScore < 90)) {
       QuizDiag.warn(QuizDiagStage.match, '拒绝：低于最终闸门',
           fields: {
@@ -1299,6 +1384,57 @@ class QuizEngine {
   @visibleForTesting
   int debugQuestionScore(String hay, String target) =>
       _questionScore(hay, target);
+
+  /// 卷面选项是否是判断题形态：恰好两项且都在「正确/错误」封闭集里。
+  ///
+  /// 判断题的答案空间是封闭的两个值，因此可以据此硬性判断
+  /// 「某条题库命中是否可能属于本题」—— 答案不在这两个值里就一定串题了。
+  static bool _isJudgementOptionSet(List<String> options) {
+    final norm = options
+        .map(QuizBankTextNormalizer.normalizeOption)
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (norm.length != 2) return false;
+    const judgement = {'正确', '错误'};
+    return norm.every(judgement.contains);
+  }
+
+  /// 题库命中的答案是否可能落在卷面选项集里。
+  ///
+  /// 用在「卷面是判断题」的场景：判断题只能答「正确」或「错误」，
+  /// 若题库命中的答案（如问答题的「150米以外」）不在这两者之中，
+  /// 说明匹配串到了**题型不同的题**上，必须丢弃 ——
+  /// 否则悬浮窗会端出一句用户无法在 A/B 里作答的话。
+  ///
+  /// 真机事故（2026-11-29 16:55）：
+  ///   卷面判断题「…应在距离对向来车150米内将远光灯改为近光灯。」A正确 B错误
+  ///   命中问答题「…距离对向来车多远将远光灯改用近光灯？」答案「150米以外」
+  ///   → 悬浮窗显示「候选1：150米以外」，用户无从下手。
+  static bool _answerFitsProbeOptions(
+    QuizBankItem item,
+    List<String> probeOptions,
+  ) {
+    final answer = QuizBankTextNormalizer.normalizeOption(item.correctAnswer);
+    if (answer.isEmpty) return false;
+    final probeNorm = probeOptions
+        .map(QuizBankTextNormalizer.normalizeOption)
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (probeNorm.isEmpty) return true; // 没有卷面证据时不做限制，交由后续闸门
+    if (probeNorm.contains(answer)) return true;
+
+    // 答案在题库自己的选项里、且与卷面同构（都是判断题）→ 允许，
+    // 此时对齐器会按内容映射；这条分支同时兜住「题库选项顺序与卷面不同」。
+    final bankNorm = item.options
+        .map(QuizBankTextNormalizer.normalizeOption)
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (bankNorm.contains(answer)) {
+      // 题库答案落在题库选项内：只要题库也是判断题形态，就能安全对齐。
+      return _isJudgementOptionSet(item.options);
+    }
+    return false;
+  }
 
   /// 试捕选项 vs 题库选项：交集占比 + 逐项最优相似度。
   int _optionsScore(Set<String> probeNorm, List<String> bankOptions) {

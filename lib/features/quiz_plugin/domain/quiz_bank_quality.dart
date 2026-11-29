@@ -67,6 +67,13 @@ class QuizBankQualitySummary {
   static String _norm(String? s) =>
       QuizBankTextNormalizer.cleanForMatch(s ?? '');
 
+  /// 公开的题干归一化（供引擎做「是否同一题干」判定）。
+  ///
+  /// 与内部分组键用的是**同一个**清洗函数，避免各写一套导致口径漂移 ——
+  /// 2026-11-29 真机事故就是「引擎用的判据」与「统计用的判据」不一致
+  /// 导致误报「2 种互斥答案」。
+  static String normalizeStem(String? question) => _norm(question);
+
   /// 题干 + 排序后选项集的分组键。
   ///
   /// 用 `\u0000` / `\u0001` 作分隔符：题干里不可能出现控制字符，
