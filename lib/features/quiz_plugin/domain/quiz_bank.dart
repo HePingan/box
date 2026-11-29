@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:developer' as developer;
 
+import 'package:flutter/foundation.dart' show VoidCallback;
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
@@ -790,6 +791,22 @@ class QuizBankCache {
     _index = _buildIndex(_items);
     _exactIndex = _buildExactIndex(_items);
     _loaded = true;
+    // 题库换了内容，任何基于旧快照算出来的派生缓存都必须失效。
+    // 尤其「看图题集合」：它决定了某题是否跳过本地直接问 AI，
+    // 用旧集合会导致新补上的题仍被误跳过、或已修的题继续被跳过。
+    _onBankReassigned?.call();
+  }
+
+  /// 订阅「题库内容被整体替换」。QuizEngine 用它在题库热更新后
+  /// 丢掉自己算的 [QuizVisualOnlyStems] 缓存。
+  ///
+  /// 用回调而不是让 QuizBankCache 直接调引擎：题库层不该反向依赖引擎，
+  /// 否则单测里任何用到题库的用例都会被拖进引擎依赖。
+  VoidCallback? _onBankReassigned;
+
+  /// 注册题库变更回调（覆盖式，同一时刻只保留一个订阅者）。
+  void onReassigned(VoidCallback? cb) {
+    _onBankReassigned = cb;
   }
 
   List<QuizBankItem> candidatesFor(String normalizedQuestion) {

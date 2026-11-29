@@ -655,8 +655,9 @@ class _QuizPluginSelfCheckPageState extends State<QuizPluginSelfCheckPage> {
                     ),
                     const SizedBox(height: AppTokens.spaceXs),
                     const Text(
-                      '同题干异答案：仅凭文字无法区分，图形题请直接看题图作答。'
-                      '带题图的数量远小于题目总数时，dHash 消歧基本无用，只能靠 AI 读屏。',
+                      '「会拒绝」= 题干和选项都一样、答案却矛盾，且没有题图，'
+                      '只能拒绝作答（这类已自动改为直接问 AI 读屏，不再白等本地匹配）。'
+                      '「选项可区分」= 题干相同但选项不同，能正常作答，不是问题。',
                     ),
                   ],
                 ),

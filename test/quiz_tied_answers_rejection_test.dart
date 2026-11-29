@@ -97,6 +97,33 @@ void main() {
         contains('题图'),
         reason: '拒绝作答时必须引导用户对照题图，实际提示：${r.error}',
       );
+      // 2026-11-29 口径：这是「拒绝」，不是「未命中」。
+      expect(r.isRefused, isTrue,
+          reason: '题库里有这道题（两条），只是答案互斥，不能说成未命中');
+    });
+
+    test('A1: 已知看图题在无 AI 兜底时也必须拒绝，且标记为 refused', () async {
+      // 关键安全用例：1.21.65 起「已知必看图」的题会跳过本地匹配直接
+      // 交 AI 读屏。但**AI 关掉时不能因此变成静默未命中** ——
+      // 那会让用户以为题库缺题，而实际是库里有矛盾答案。
+      QuizBankCache.instance.assign(twinBank());
+      final engine = QuizEngine(
+        config: const QuizConfig(bankEnabled: true, allowExternalApi: false),
+      );
+
+      final r = await engine.search(
+        '这个标志是什么含义？',
+        probeOptions: twinOptions,
+      );
+
+      expect(r.isSuccess, isFalse);
+      expect(r.answers, isEmpty);
+      expect(
+        r.isRefused,
+        isTrue,
+        reason: '跳过本地匹配不等于"题库没有"：仍须报告"有这题但拒绝作答"',
+      );
+      expect(r.error, contains('题图'));
     });
 
     test('A2: 判断题孪生（正确/错误互斥）同样必须拒绝', () async {

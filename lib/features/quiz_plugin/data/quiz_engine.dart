@@ -11,6 +11,7 @@ import 'package:http/http.dart' as http;
 import '../../../utils/app_logger.dart';
 import '../domain/quiz_config.dart';
 import '../domain/quiz_bank.dart';
+import '../domain/quiz_bank_quality.dart';
 import '../domain/quiz_text_metrics.dart';
 import '../domain/ocr_quiz_parser.dart';
 import '../domain/quiz_answer_aligner.dart';
@@ -213,7 +214,11 @@ class QuizEngine {
   static String clientVersionTag = '';
 
   QuizEngine({required this.config, http.Client? httpClient})
-    : _http = httpClient ?? http.Client();
+    : _http = httpClient ?? http.Client() {
+    // 题库热更新后，本引擎算的「看图题集合」会过期 —— 用旧集合会让
+    // 新补题图的题继续被跳过、新录入的矛盾题不被跳过。订阅题库变更自清缓存。
+    QuizBankCache.instance.onReassigned(invalidateVisualOnlyStems);
+  }
 
   /// HTTP 客户端（单测注入假实现；线上用默认实现）。
   final http.Client _http;
@@ -231,6 +236,48 @@ class QuizEngine {
   /// 这里是「只有 2~3 条但**选项集逐字相同、答案不同**」——用户看到的题目
   /// 完全一样，答案却相反，靠条数阈值拦不住（见 _searchBank 内的注释）。
   List<String> _lastTiedAnswers = const [];
+
+  /// 「必须看图才能答」的题干集合（懒加载，从题库实时算）。
+  ///
+  /// 首次用到时算一次并缓存；题库热更新后由 [invalidateVisualOnlyStems] 失效。
+  /// 算一次的成本是遍历全库（数千条）+ 建立哈希/排序键，约几十毫秒，
+  /// 只在第一次搜题时付一次，后续 O(1) 查表。
+  QuizVisualOnlyStems? _visualOnlyStems;
+  bool _visualOnlyStemsComputed = false;
+
+  /// 本次搜索是否因「已知必看图」而跳过了本地匹配。
+  /// `search()` 据此在**没有 AI 兜底**时仍然返回「拒绝作答」而不是
+  /// 「未命中」—— 否则用户会以为题库缺题，而实际是库里有矛盾答案。
+  bool _lastSkippedAsVisualOnly = false;
+
+  /// 题库更新后调用，让下次搜题重算看图题集合。
+  void invalidateVisualOnlyStems() {
+    _visualOnlyStems = null;
+    _visualOnlyStemsComputed = false;
+  }
+
+  QuizVisualOnlyStems? get _visualOnlyStemsOrCompute {
+    if (_visualOnlyStemsComputed) return _visualOnlyStems;
+    _visualOnlyStemsComputed = true;
+    try {
+      final items = QuizBankCache.instance.items;
+      if (items.isEmpty) return null;
+      final t = Stopwatch()..start();
+      _visualOnlyStems = QuizVisualOnlyStems.fromItems(items);
+      t.stop();
+      QuizDiag.log(
+        QuizDiagStage.match,
+        '看图题集合已计算',
+        fields: {'stems': _visualOnlyStems!.length, 'ms': t.elapsedMilliseconds},
+      );
+      return _visualOnlyStems;
+    } catch (e) {
+      // 算不出来不能影响正常搜题：退化为原来「照常匹配 + 护栏拒绝」的行为。
+      QuizDiag.warn(QuizDiagStage.match, '看图题集合计算失败，退化为原行为',
+          fields: {'err': '$e'});
+      return null;
+    }
+  }
 
   Future<QuizResult> search(
     String question, {
@@ -252,6 +299,7 @@ class QuizEngine {
       try {
         _lastStemExplosionCount = 0;
         _lastTiedAnswers = const [];
+        _lastSkippedAsVisualOnly = false;
         final bankResult = await _searchBank(
           trimmed,
           probeOptions: probeOptions,
@@ -366,6 +414,46 @@ class QuizEngine {
         : parsed.options;
     final hay = QuizBankTextNormalizer.cleanForMatch(searchQuestion);
     if (hay.isEmpty) return null;
+
+    // ── 已确认「必须看图才能答」的题干：跳过本地，直接交给 AI 读屏 ──
+    //
+    // 2026-11-29 真机证据：36 组 / 78 条无题图风险题**必然**被护栏拒绝。
+    // 在那之前本地要白跑一遍匹配、用户白等一遍（实测本地 6ms 但随后
+    // AI 读屏要 7.3 秒 —— 本地这段虽短，真正的问题是它每次都先端出
+    // 「有这题但矛盾」再改口，体验上是两次结论）。
+    //
+    // 直接放行给上层：返回 null 表示「本地没有可用结果」，
+    // 上层会立刻走读屏，不再经历「拒绝→改问」的来回。
+    //
+    // 判据来自题库实时计算（QuizVisualOnlyStems），不是硬编码题干 ——
+    // 题库增删后自动跟着变。只有「题干+选项集逐字相同且答案互斥」才算，
+    // 选项能区分的 76 组 / 530 题不受影响。
+    if (_visualOnlyStemsOrCompute?.contains(searchQuestion) == true &&
+        (imagePerceptualHash ?? '').trim().isEmpty) {
+      QuizDiag.warn(
+        QuizDiagStage.match,
+        '跳过本地：该题已知必须看图才能答（题库多答案无题图），直接交读屏',
+        fields: {'q': hay.length > 20 ? '${hay.substring(0, 20)}…' : hay},
+      );
+      AppLogger.instance.logTo(
+        LogChannel.quiz,
+        'MATCH SKIP visualOnly bankSize=${QuizBankCache.instance.items.length} '
+            '—— 已知多答案无题图，不端候选',
+        level: LogLevel.info,
+      );
+      _lastSkippedAsVisualOnly = true;
+      _lastStemExplosionCount = 0;
+      // 记下「题库有这题」：不能返回空列表了事，否则 search() 会把
+      // 它当成「未命中」，用户看到的是「题库没有」，反而更误导。
+      final cands = QuizBankCache.instance.candidatesFor(hay);
+      final answers = <String>{
+        for (final c in cands)
+          if (c.correctAnswer.trim().isNotEmpty) c.correctAnswer.trim(),
+      };
+      _lastTiedAnswers = answers.toList();
+      return null;
+    }
+
     final stemLooksImage =
         _stemLooksLikeImageQuestion(searchQuestion) ||
         _stemLooksLikeImageQuestion(question);
