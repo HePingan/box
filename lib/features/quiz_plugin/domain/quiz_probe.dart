@@ -68,9 +68,13 @@ class QuizProbeOutcome {
     if (r.isSuccess) {
       verdict = QuizProbeVerdict.ok;
       headline = '命中：${r.answers.length} 条答案';
-    } else if (r.stemExplosion) {
+    } else if (r.isRefused) {
+      // 用引擎给的明确标记，不再靠 stemExplosion 猜。
+      // refused 与 miss 的行动方向相反：一个该去看题图，一个该去补题。
       verdict = QuizProbeVerdict.refused;
-      headline = '题库有这题，但拒绝作答';
+      headline = r.refusedAnswers.length > 1
+          ? '题库有这题，但 ${r.refusedAnswers.length} 种答案矛盾，拒绝作答'
+          : '题库有这题，但拒绝作答';
     } else if (r.error == null) {
       verdict = QuizProbeVerdict.miss;
       headline = '题库没有命中';
@@ -89,6 +93,11 @@ class QuizProbeOutcome {
     if (r.answers.isNotEmpty) {
       parts.add(
         '答案：${r.answers.map((a) => a.correctAnswer).join(' / ')}',
+      );
+    }
+    if (r.refusedAnswers.isNotEmpty) {
+      parts.add(
+        '互斥答案：${r.refusedAnswers.map((a) => a.correctAnswer).join(' / ')}',
       );
     }
     if (r.error != null && r.error!.isNotEmpty) {

@@ -30,6 +30,8 @@ class QuizResult {
     this.imageUrl,
     this.stemExplosion = false,
     this.stemExplosionCount = 0,
+    this.refused = false,
+    this.refusedAnswers = const [],
   });
 
   final String question;
@@ -48,6 +50,19 @@ class QuizResult {
   final bool stemExplosion;
   final int stemExplosionCount;
 
+  /// **题库里有这题，但主动拒绝作答**（与「题库没有这题」是两件事）。
+  ///
+  /// 2026-11-29 真机日志暴露的口径错误：护栏拒绝时上层仍打印
+  /// 「无结果：引擎未命中」，用户以为题库缺题，跑去补一批本来就存在的题。
+  ///
+  /// 拒绝有两种来源：并列互斥答案（2~3 条）、候选爆炸（几十上百条）。
+  /// 两者都置 [refused]=true，靠 [stemExplosionCount] 与
+  /// [refusedAnswers] 区分严重程度。
+  final bool refused;
+
+  /// 被拒绝时那几种互相矛盾的答案（供 UI 展示「矛盾在哪」）。
+  final List<QuizAnswer> refusedAnswers;
+
   QuizResult copyWith({
     String? question,
     List<QuizAnswer>? answers,
@@ -57,6 +72,8 @@ class QuizResult {
     String? imageUrl,
     bool? stemExplosion,
     int? stemExplosionCount,
+    bool? refused,
+    List<QuizAnswer>? refusedAnswers,
   }) {
     return QuizResult(
       question: question ?? this.question,
@@ -67,10 +84,16 @@ class QuizResult {
       imageUrl: imageUrl ?? this.imageUrl,
       stemExplosion: stemExplosion ?? this.stemExplosion,
       stemExplosionCount: stemExplosionCount ?? this.stemExplosionCount,
+      refused: refused ?? this.refused,
+      refusedAnswers: refusedAnswers ?? this.refusedAnswers,
     );
   }
 
   bool get isSuccess => error == null && answers.isNotEmpty;
+
+  /// 是不是「题库有题但拒绝作答」。UI 与日志必须走这个判断，
+  /// 不要再用 `!isSuccess` 一刀切成「未命中」。
+  bool get isRefused => refused && !isSuccess;
 }
 
 /// 从模型读屏输出的散文/JSON 混合文本中提取结构化答案。
@@ -247,6 +270,11 @@ class QuizEngine {
             source: '本地题库',
             stemExplosion: true,
             stemExplosionCount: _lastStemExplosionCount,
+            // 关键：标成「拒绝」而不是「未命中」—— 题库里有这题。
+            refused: true,
+            refusedAnswers: _lastTiedAnswers
+                .map((a) => QuizAnswer(text: a, correctAnswer: a))
+                .toList(),
           );
         }
         if (_lastStemExplosionCount > 0) {
@@ -259,6 +287,8 @@ class QuizEngine {
             source: '本地题库',
             stemExplosion: true,
             stemExplosionCount: _lastStemExplosionCount,
+            // 同样是「拒绝」：题库里有这题（而且有几十上百条）。
+            refused: true,
           );
         }
         if (bankResult != null && bankResult.isNotEmpty) {

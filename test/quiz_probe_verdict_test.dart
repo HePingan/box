@@ -20,6 +20,8 @@ void main() {
     int elapsedMs = 12,
     bool stemExplosion = false,
     int stemExplosionCount = 0,
+    bool refused = false,
+    List<QuizAnswer> refusedAnswers = const [],
   }) =>
       QuizResult(
         question: 'q',
@@ -29,6 +31,8 @@ void main() {
         elapsedMs: elapsedMs,
         stemExplosion: stemExplosion,
         stemExplosionCount: stemExplosionCount,
+        refused: refused,
+        refusedAnswers: refusedAnswers,
       );
 
   group('结论分类', () {
@@ -44,11 +48,18 @@ void main() {
       expect(o.headline, contains('命中'));
     });
 
-    test('被护栏拒绝（stemExplosion）→ refused，不是 miss', () {
+    test('被护栏拒绝（refused）→ refused，不是 miss', () {
       final o = QuizProbeOutcome.from(make(
         error: '该题在题库中有 2 种互斥答案（题干与选项完全相同，题库未存题图，无法区分），请对照题图作答',
         stemExplosion: true,
         stemExplosionCount: 2,
+        // 2026-11-29：引擎现在会显式置 refused。只设 stemExplosion 不再
+        // 被当作「拒绝」—— 那是推断，这里是事实声明。
+        refused: true,
+        refusedAnswers: const [
+          QuizAnswer(correctAnswer: '前方路口不能左转', text: '前方路口不能左转'),
+          QuizAnswer(correctAnswer: '前方路口不能直行', text: '前方路口不能直行'),
+        ],
       ));
       expect(o.verdict, QuizProbeVerdict.refused,
           reason: '判成 miss 会让用户以为题库缺题，实际是库里有两组矛盾答案');

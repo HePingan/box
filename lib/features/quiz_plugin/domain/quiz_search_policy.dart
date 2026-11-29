@@ -50,12 +50,50 @@ class QuizSearchPolicy {
   /// 刷成候选。后缀只属于切题身份（generation/_activeQuestionFingerprint）
   /// 机制，排名/节流一律以纯题干为键。
   static String stemFingerprint(String raw) {
-    var s = QuizBankTextNormalizer.stripQuestionPrefix(raw);
+    // ⚠️ 顺序很重要：必须在 stripQuestionPrefix **之前**剥尾部 OCR 噪音。
+    // stripQuestionPrefix 内部第一件事就是 `replaceAll(RegExp(r'\s+'), '')`，
+    // 剥完空白后 `掉头。 i` 变成 `掉头。i`，噪音与正文之间再无空白分隔，
+    // 就再也无法和「答案是B」这种正文里的字母区分了。
+    var s = stripTrailingOcrNoise(raw);
+    s = QuizBankTextNormalizer.stripQuestionPrefix(s);
     // 只剥「|image:」+ 16 位 hex 的结尾后缀（dHash 由
     // _captureImageHashForDisambiguation 校验 ^[0-9a-f]{16}$ 才会拼接），
     // 普通题干文本不可能撞上该模式。
     s = s.replaceFirst(RegExp(r'\|image:[0-9a-f]{16}$'), '');
     return s.replaceAll(RegExp(r'\s+'), '').toLowerCase();
+  }
+
+  static final RegExp _cjkRe = RegExp(r'[\u4e00-\u9fff]');
+
+  /// 剥掉题干尾部「空白 + 1~2 个 ASCII 字母/数字」的 OCR 噪音。
+  ///
+  /// 真机证据（2026-11-29 自检日志）：同一道题在 7 秒内被搜了 8 次，
+  /// 因为读屏两次解析出的题干分别是
+  ///     `图中路段不允许掉头。`      （qLen=10）
+  ///     `图中路段不允许掉头。 i`    （qLen=12）
+  /// 尾巴上的 ` i` 是 OCR 把某个图标/角标识别成的字母。`stemFingerprint`
+  /// 会去掉所有空白变成 `…掉头。i`，与干净的 `…掉头。` **不相等**，于是
+  /// 节流和来源排名都把它当成新题 → 重复触发、重复打日志、白耗 8 次。
+  ///
+  /// 判据刻意保守 —— 三个条件同时满足才剥：
+  ///   1. 噪音与正文之间有**空白分隔**（`掉头。 i` 剥，`答案是B` 不剥）；
+  ///   2. 噪音是 1~2 个 ASCII 字母数字（不是中文、不是标点）；
+  ///   3. 剥完剩余部分仍含中文且不短于 2 字（不把题干剥空）。
+  /// 宁可漏剥也不能误剥：误剥会让两个不同题目的指纹撞在一起。
+  static String stripTrailingOcrNoise(String s) {
+    if (!_cjkRe.hasMatch(s)) return s;
+    final noise = RegExp(r'\s+[A-Za-z0-9]{1,2}\s*$');
+    var out = s;
+    // 最多剥 3 轮，防 `i l 1` 这种连串
+    for (var i = 0; i < 3; i++) {
+      final m = noise.firstMatch(out);
+      if (m == null) break;
+      final candidate = out.substring(0, m.start);
+      if (!_cjkRe.hasMatch(candidate)) break;
+      if (candidate.trim().length < 2) break;
+      out = candidate;
+    }
+    return out;
   }
 
   /// 两个指纹是不是**同一道题**（纯题干相等，忽略 `|image:<dHash>` 等切题后缀）。

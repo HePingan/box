@@ -1373,7 +1373,35 @@ class QuizPluginEntry {
           return;
         }
         if (!result.isSuccess) {
-          QuizDiag.warn(QuizDiagStage.result, '无结果：引擎未命中，悬浮窗停在检索中');
+          if (result.isRefused) {
+            // 题库**有**这题，但护栏主动拒绝作答（并列互斥/候选爆炸）。
+            // 2026-11-29 前这里也打「未命中」，导致用户以为题库缺题。
+            QuizDiag.warn(
+              QuizDiagStage.result,
+              '本地题库有这题但拒绝作答（答案互斥），转读屏',
+              fields: {
+                'tied': result.refusedAnswers.length,
+                'cand': result.stemExplosionCount,
+                'fp': fingerprint,
+              },
+            );
+          } else {
+            QuizDiag.warn(QuizDiagStage.result, '无结果：引擎未命中，悬浮窗停在检索中');
+          }
+        }
+        // 本地题库拒绝作答时，用户看到的「检索中」会持续到读屏返回（实测 7.3s）。
+        // 期间必须给一句能解释当前状态的话，否则就是「点了没反应」——
+        // 他以为是卡住了，其实是护栏在保护他不被给错答案。
+        if (result.isRefused && config.allowExternalApi) {
+          await _pushOverlay(
+            question: captured,
+            answers: '本地题库有这题，但存了 ${result.refusedAnswers.isEmpty ? '多种' : '${result.refusedAnswers.length} 种'}'
+                '互相矛盾的答案（题干与选项完全相同、题库没有题图，无法区分）。'
+                '正在改问 AI 读屏，请稍候…',
+            displayMode: config.displayMode,
+            status: 'searching',
+            fingerprint: fingerprint,
+          );
         }
         if (result.isSuccess) {
           final source = _sourceForResult(result);
