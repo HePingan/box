@@ -876,8 +876,35 @@ class QuizEngine {
     // 真正的病态场景是：选项集**逐字相同**、答案却相反 —— 用户看到的四个
     // 选项一模一样，答案却是「不能左转」vs「不能直行」，那才是无从判断。
     if (noUniqueWinner && !hasProbeImageHash) {
+      // ⚠️ 2026-11-29 事故（用户 17:24 真机日志）：并列判定必须看**题干分**，
+      //    不能用被选项分拉平后的总分。
+      //
+      // 现场日志：
+      //   score=94 q=70 o=100 qid=quiz_00372668b03e
+      //   score=88 q=40 o=100 qid=quiz_00454dffd1c5
+      //   score=87 q=35 o=100 qid=quiz_0060eeaa01c4
+      //   → 拒绝：并列最高分 + 选项集相同 + 答案互斥
+      //
+      // 这三条**题干分是 70 / 40 / 35，完全不是同一道题**。它们看起来并列，
+      // 只因为都是判断题、选项都是「正确/错误」，oScore 齐刷刷 100 分。
+      // 对判断题来说 oScore 恒为满分（只要卷面正常解析出 A/B），
+      // 它**不携带任何区分信息**；拿它参与并列判定，等于把三道无关题
+      // 硬凑成「同一题的两个矛盾答案」，然后拒绝作答 ——
+      // 用户看到的就是「题库有这题但拒绝」+ 之后漏出的错配答案。
+      //
+      // 正确判据：只在**题干本身就分不开**时才算并列。
+      // 判断题一律按题干分判（qScore），因为 oScore 对它无意义。
+      final judgementMeasure =
+          probeJudgement || scored.every((c) => _isJudgementOptionSet(c.item.options));
       final tiedOptions = scored
-          .where((c) => topScore - c.score < stemExplosionMinWinGap)
+          .where((c) {
+            if (judgementMeasure) {
+              // 判断题：看题干分。差距 ≥ 8 就不是同一题，不构成并列。
+              final bestQ = scored.first.qScore;
+              return bestQ - c.qScore < stemExplosionMinWinGap;
+            }
+            return topScore - c.score < stemExplosionMinWinGap;
+          })
           .toList();
       final hasAnyImageEvidence = tiedOptions.any(
         (c) => _isValidDHash(c.item.imageRegionHash),
@@ -1084,12 +1111,31 @@ class QuizEngine {
         },
       );
     }
-    if (top.isEmpty || (top.first.qScore < 60 && top.first.oScore < 90)) {
+    // ⚠️ 2026-11-29 事故：这里原来是 `&&`，两个条件必须同时不达标才拒绝。
+    //
+    // 真机日志 17:24:57：
+    //   MATCH HIT n=1 score=0.3 q=78 o=0 ans=150米以外
+    //   → q=78 ≥ 60 满足，`o=0 < 90` 就被短路掉了，直接放行。
+    //
+    // 后果：一道**选项完全对不上**（o=0）的题，仅凭题干 78 分就把
+    // 「150米以外」端给用户 —— 那不是判断题的 A/B 选项，用户无法作答。
+    //
+    // 正确判据（与候选阶段同一逻辑）：题干和选项是**两个独立证据**，
+    // 任一完全不成立就不该出答案。
+    //   · 有卷面选项可对照时（probeOptNorm 非空）：oScore 过低（<40）
+    //     说明命中的是另一道题，拒绝
+    //   · 无卷面选项时（o=0 是「没数据」而非「不匹配」）：只按题干判
+    final hasProbeOptions = probeOptNorm.isNotEmpty;
+    final optionHopeless =
+        !top.isEmpty && hasProbeOptions && top.first.oScore < 40;
+    if (top.isEmpty || top.first.qScore < 60 || optionHopeless) {
       QuizDiag.warn(QuizDiagStage.match, '拒绝：低于最终闸门',
           fields: {
             'top': top.length,
             'q': top.isEmpty ? '-' : top.first.qScore,
             'o': top.isEmpty ? '-' : top.first.oScore,
+            'hasProbeOpts': hasProbeOptions,
+            'optHopeless': optionHopeless,
           });
       return null;
     }
