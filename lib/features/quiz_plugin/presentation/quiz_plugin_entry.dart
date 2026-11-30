@@ -1038,14 +1038,24 @@ class QuizPluginEntry {
   /// 真机表现就是徽章「重试中 → 未命中 → 重试中」反复闪（19:01 截图）。
   ///
   /// 现在同题终结后进 20s 冷却，冷却内直接跳过（悬浮窗保留现有结论）。
-  /// 手动点 AI 按钮走 `manualVision`，不经过这里，随时可重试。
+  ///
   static bool _shouldSkipDuplicateSearch(
     String question,
     String method,
-    List<String> probeOptions,
-  ) {
-    // 用户手动触发的搜索必须放行：他想再试一次是明确意图。
-    if (method == 'manualSearch' || method == 'searchWithProbeText') {
+    List<String> probeOptions, {
+    /// 是否为**用户主动点击**触发的检索。
+    ///
+    /// ⚠️ 2026-11-30 二次修正（1.21.76+433 仍循环）：不能靠 `method` 名字判断。
+    /// 真机日志证明 `searchWithProbeText`（原生的试捕/自动捕获继续搜）会转调
+    /// `manualSearch`，于是 method 同样是 'manualSearch'。上一版在这个白名单里
+    /// `clearTerminalFailure()`，等于**每拍都主动把冷却清掉** —— 冷却写了也白写，
+    /// 日志里 `recordTerminalFailure cooldownS=20` 与紧接的下一轮检索交替出现。
+    ///
+    /// 所以判定权交给调用方：只有用户在悬浮窗/App 里**真的点了**按钮，
+    /// 才是「明确想再试一次」，才允许清冷却并放行。
+    bool userInitiated = false,
+  }) {
+    if (userInitiated) {
       _searchPolicy.clearTerminalFailure();
       return false;
     }
@@ -1348,6 +1358,12 @@ class QuizPluginEntry {
     String? imageHash,
     int? requestGeneration,
     String? requestFingerprint,
+    /// 用户是否**主动点了**搜索/AI 按钮。
+    ///
+    /// ⚠️ 2026-11-30：只有这个标志才允许突破终结态冷却。不能看 `method` 名字 ——
+    /// 原生试捕（`searchWithProbeText`）转调 `manualSearch` 时 method 也是
+    /// 'manualSearch'，靠名字判断会让自动循环伪装成手动点击。
+    bool userInitiated = false,
   }) async {
     final captured = question.trim();
     if (captured.isEmpty) {
@@ -1391,9 +1407,32 @@ class QuizPluginEntry {
     if (!_isCurrentRequest(currentGeneration, fingerprint)) {
       return;
     }
+    // ⚠️ 2026-11-30：终结态冷却必须**先于** forceRedraw 判定。
+    //
+    // forceRedraw 的本意是「重画已锁定的答案」，可终结态的题**没有锁定答案**
+    // （它被拒绝了）—— 重画只会再跑一遍必然失败的全量检索。
+    // 真机 19:33 日志里每拍都出现「score=40 / 拒绝 / recordTerminalFailure」三连，
+    // 就是因为 forceRedraw 豁免绕过了冷却。
+    if (!userInitiated &&
+        _searchPolicy.inTerminalCooldown(
+          stem: fingerprint,
+          options: probeOptions,
+        )) {
+      QuizDiag.log(QuizDiagStage.throttle, '跳过：同题仍在终结态冷却窗口内',
+          fields: {
+            'cooldownS': QuizSearchPolicy.terminalCooldown.inSeconds,
+            'forceRedraw': forceRedraw,
+          });
+      return;
+    }
     // 回滑重绘必须绕过节流：本题已有锁定答案，节流会把它当"完全重复"吞掉，
     // 而此刻悬浮窗显示的可能正是别的题的答案。
-    if (!forceRedraw && _shouldSkipDuplicateSearch(fingerprint, method, probeOptions)) {
+    if (!forceRedraw && _shouldSkipDuplicateSearch(
+          fingerprint,
+          method,
+          probeOptions,
+          userInitiated: userInitiated,
+        )) {
       return;
     }
     // 记录「本次即将发起」的请求。只有它产出成功结果后，窗口内的完全重复
@@ -1710,6 +1749,13 @@ class QuizPluginEntry {
   static Future<void> manualSearch(
     String question, {
     List<String> probeOptions = const [],
+    /// 是否用户在界面上主动点击触发。
+    ///
+    /// ⚠️ 2026-11-30：`searchWithProbeText`（原生试捕/自动继续搜）会转调本方法，
+    /// 那时 method 同样是 'manualSearch'。若按名字判断「手动」就能突破冷却，
+    /// 自动循环会伪装成手动点击让冷却彻底失效（1.21.76+433 实测仍循环的根因）。
+    /// 因此只有真正的 UI 点击才传 true。
+    bool userInitiated = false,
   }) async {
     final config = await loadConfig();
     await _runSearch(
@@ -1717,6 +1763,7 @@ class QuizPluginEntry {
       config: config,
       method: 'manualSearch',
       probeOptions: probeOptions,
+      userInitiated: userInitiated,
     );
   }
 
@@ -1733,6 +1780,11 @@ class QuizPluginEntry {
     List<String> probeOptions = const [],
   }) async {
     final captured = question.trim();
+    // ⚠️ 2026-11-30：用户主动点 AI 按钮 = 明确想再试一次 → 解除终结态冷却。
+    // 否则被拒绝过的题在 20s 冷却内点 AI 也会被静默拦下（AI 按钮走的是独立
+    // 读屏链路、不经过 _runSearch 的冷却门，但冷却状态仍需清掉，
+    // 以防用户点完 AI 后自动扫描继续被冷却挡住、画面迟迟不更新）。
+    _searchPolicy.clearTerminalFailure();
     // ⚠️ 2026-11-29 真机事故：这里原来是 `if (captured.isEmpty) return;`
     // —— 用户点了 AI 按钮，界面上**什么都不会变**，看起来就是「没反应」。
     // 空题干的真实来源是解析器没抓到题干（自检日志 PARSE qLen=0，rawLines=3
@@ -2465,7 +2517,9 @@ class QuizPluginEntry {
             : '';
         try {
           if (call.method == 'manualSearch') {
-            await manualSearch(question);
+            // 原生 `btn_search` 是用户**主动点**的搜索键 → 允许突破终结态冷却。
+            // 注意：与 `searchWithProbeText`（自动试捕，见下）不是一回事。
+            await manualSearch(question, userInitiated: true);
           } else if (call.method == 'visionSearch') {
             await visionSearch(question);
           } else {

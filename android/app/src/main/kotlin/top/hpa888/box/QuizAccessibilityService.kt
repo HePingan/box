@@ -164,6 +164,14 @@ class QuizAccessibilityService : AccessibilityService() {
         private var lastContentCaptureAt = 0L
         private var lastQuestion = ""
         private var lastQuestionSentAt = 0L
+        // ⚠️ 2026-11-30（1.21.76+433 仍循环的根因）：同一道题在同一屏上，
+        // 无障碍节点会给出**多种等价 payload**（题干相同，换行/选项行不同）：
+        //   形态A rawLines=3  opts=2 sawOpt=false type=true_false
+        //   形态B rawLines=11 opts=3 sawOpt=true  type=single_choice
+        // 只比 `payload == lastQuestion` 时恒不相等 ⇒ 去重形同虚设 ⇒ 同秒连发 3~5 次
+        // ⇒ 每次都全量检索并「拒绝 → 记终结态」⇒ 徽章无限闪。
+        // 改按题干指纹（首行去空白）判同一题。
+        private var lastSentStemKey = ""
         @Volatile private var runningService: QuizAccessibilityService? = null
         // 无障碍悬浮窗最近一次创建是否失败（供诊断用）
         @Volatile var accessibilityOverlayCreateFailed: Boolean = false
@@ -4977,8 +4985,29 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
         if (payload.isBlank()) return
         // 仅在同一屏幕稳定期内抑制重复；题目 A → B → A 必须再次投递，
         // 否则 Dart 无法恢复 A 的答案。Dart 层已有指纹/命中锁防重复搜题。
+        //
+        // ⚠️ 2026-11-30 二次修正（1.21.76+433 真机仍循环）：原来只比 `payload == lastQuestion`
+        // 且窗口仅 900ms，实测挡不住这个循环。原因：
+        //
+        //   同一道题在同一屏上，无障碍节点会给出**多种等价 payload**：
+        //     形态A rawLines=3  qLen=40 opts=2 sawOpt=false  type=true_false
+        //     形态B rawLines=11 qLen=40 opts=3 sawOpt=true   type=single_choice
+        //   两者字符串不同 ⇒ `payload == lastQuestion` 恒 false ⇒ 900ms 去重形同虚设。
+        //   真机 19:33 日志：同一秒内连发 3~5 次 onQuestionCaptured，每次都跑一遍
+        //   全量题库检索并「拒绝 → 记终结态」，Dart 侧冷却被反复清掉（试捕转
+        //   manualSearch 曾误判为手动），徽章就一直闪。
+        //
+        // 改为按「题干指纹」去重 + 窗口拉到 1.5s：
+        //   · 指纹取 payload 首行（题干），忽略换行/选项行差异；
+        //   · 形态A/形态B 首行相同 ⇒ 判为同一题 ⇒ 拦下；
+        //   · 换题（首行变了）立即放行，A→B→A 也不会被永久拦死。
         val now = System.currentTimeMillis()
-        if (payload == lastQuestion && now - lastQuestionSentAt < 900L) return
+        val stemKey = payload.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.isNotEmpty() }
+            ?.replace(Regex("\\s+"), "")
+            ?: ""
+        if (stemKey == lastSentStemKey && now - lastQuestionSentAt < 1500L) return
         if (!debugCapture && config.filterNoise && !QUIZ_KEYWORDS.any { cleaned.contains(it, ignoreCase = true) }) return
 
         val activeChannel = resolveChannel()
@@ -4988,6 +5017,7 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
         }
 
         lastQuestion = payload
+        lastSentStemKey = stemKey
         lastQuestionSentAt = now
         Log.d(TAG, "捕获题目: $payload")
         activeChannel.invokeMethod("onQuestionCaptured", mapOf("question" to payload))
