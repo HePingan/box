@@ -783,9 +783,12 @@ class OverlayGeometryPolicyTest {
     }
 
     @Test
-    fun `badge - searching shows 读屏中 amber`() {
+    fun `badge - searching shows 检索中 amber`() {
+        // 2026-11-30 优化：本地题库检索也叫 searching，写「读屏中」会误导用户
+        // 以为正在联网等大模型（实际本地毫秒级跑完、根本没碰网络）。
+        // 真正读屏时由 vision 进度横幅表达「正在识别/请求大模型」，徽章只说检索中。
         val badge = badgeState(true, "searching", 0, 0, null)
-        assertEquals("读屏中", badge.text)
+        assertEquals("检索中", badge.text)
         assertEquals(0xFFF59E0B.toInt(), badge.colorArgb)
     }
 

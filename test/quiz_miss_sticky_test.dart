@@ -111,7 +111,7 @@ void main() {
       return f.readAsStringSync();
     }
 
-    test('service：searching 清空正文，retrying 保留正文', () {
+    test('service：searching 显示过程说明（不再无条件清空），retrying 保留正文', () {
       final kt = readKt('QuizAccessibilityService.kt');
       expect(kt.contains('val isRetryingNow = overlayStatus == "retrying"'), isTrue,
           reason: 'retrying 必须有独立判定，否则回到「只认 searching」');
@@ -120,9 +120,25 @@ void main() {
         isTrue,
         reason: 'retrying 正文要按失败提示渲染（用户正在看的就是这条提示）',
       );
-      // 清空正文只允许发生在 searching 分支
-      expect(kt.contains('if (isSearchingNow) {\n            aTv?.text = ""'),
-          isTrue);
+      // ⚠️ 2026-11-30 契约变更：searching 不再无条件清空正文。
+      //
+      // 旧契约要求 `if (isSearchingNow) { aTv?.text = "" }`，理由是「检索中
+      // 不与标题三重复」。但 Dart 侧在搜题期间推的恰恰是**唯一能解释当前状态
+      // 的那句话**（例：本地题库拒绝作答时那条 61 字的解释），实测被整段丢掉，
+      // 用户在这 7.3 秒里只看到「题干 + 空白」，观感就是卡死。
+      //
+      // 新契约：searching 时正文显示 Dart 给的过程说明；只有确实没给说明
+      // 才留空（避免与标题重复）。
+      expect(
+        kt.contains('isSearchingNow -> searchingHint'),
+        isTrue,
+        reason: 'searching 必须渲染 Dart 侧给的过程说明，否则又回到「一片空白」',
+      );
+      expect(
+        kt.contains('if (isSearchingNow) {\n                // 检索中且 Dart 没给说明：留空即可'),
+        isTrue,
+        reason: '没给说明时才允许留空',
+      );
     });
 
     test('service：retrying 不算「答案已就绪」（否则过程框被收起）', () {

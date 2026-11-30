@@ -710,10 +710,14 @@ class QuizPluginEntry {
   /// 标题栏内联相似度胶囊文案。取代原独立 `status_row`（那条白底+蓝块很割裂）。
   ///
   /// 约束：必须短（≤6 字符），否则窄机型标题栏又被挤爆（本轮已修过一次）。
+  ///
+  /// ⚠️ 2026-11-30：检索中不再写「读屏中」。本地题库检索（毫秒级）也叫
+  /// searching，写「读屏中」会让用户以为正在联网等大模型 —— 其实根本没碰
+  /// 网络。真正读屏由进度横幅的「正在识别题目…／正在请求大模型…」表达。
   static String similarityPillText(int? percent,
       {required bool hit, bool searching = false}) {
     if (searching) {
-      return '读屏中';
+      return '检索中';
     }
     if (!hit || percent == null) {
       return '未命中';

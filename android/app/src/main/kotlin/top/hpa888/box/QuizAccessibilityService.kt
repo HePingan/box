@@ -530,6 +530,19 @@ class QuizAccessibilityService : AccessibilityService() {
     private val visionTickerHandler = Handler(Looper.getMainLooper())
     private var visionTickerRunnable: Runnable? = null
     private var visionStartedAt = 0L
+
+    /**
+     * 搜题流程运行态（2026-11-30 新增）。
+     *
+     * 与 [visionRunning] 分开：`visionRunning` 只表示「真在读屏（截图→大模型）」，
+     * 而本地题库检索、试捕文本搜索也属于「正在搜题」。原来只有前者有反馈，
+     * 后者全程零变化 —— 一旦走到「本地拒绝→转读屏」那条 7.3 秒的路，用户
+     * 就只看到一片空白。
+     */
+    private var searchRunning = false
+    private var searchStartedAt = 0L
+    private val searchTickerHandler = Handler(Looper.getMainLooper())
+    private var searchTickerRunnable: Runnable? = null
     /** 手动 AI 读屏是否在运行（markVisionRunning 维护；汇聚点按 VisionRunningStatePolicy 消费）。 */
     @Volatile private var visionRunning = false
     private var overlaySimilarity: Int? = null
@@ -1248,6 +1261,11 @@ class QuizAccessibilityService : AccessibilityService() {
                 probeFromSavedRegionForAnswer()
             }
             view.findViewById<View>(R.id.btn_search)?.setOnClickListener {
+                // ⚠️ 2026-11-30 优化：原来这里只 invokeMethod，**不给任何运行态反馈**。
+                // 本地题库搜索虽然常在 100ms 内返回，但一旦命中的是「本地拒绝→转
+                // 读屏」那条路（实测 7.3s），界面全程零变化，用户以为点击没生效。
+                // 现在统一走 startSearchRunning：徽章「检索中」+ 进度横幅 + 按钮变淡。
+                startSearchRunning(view)
                 resolveChannel()?.invokeMethod("manualSearch", mapOf("question" to overlayQuestion))
             }
             // AI 读屏：手动按键，绕过自动流程直接让大模型读屏作答。
@@ -1670,6 +1688,101 @@ class QuizAccessibilityService : AccessibilityService() {
         try {
             android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show()
         } catch (_: Throwable) {}
+    }
+
+    /**
+     * 通用搜题运行态（本地题库 / 试捕文本 / 读屏共用）。
+     *
+     * ⚠️ 2026-11-30 优化：原来只有 `btn_ai_vision` 会调 markVisionRunning，
+     * `btn_search`（主搜题入口）和自动捕获走的 searchWithProbeText 全程**零反馈**。
+     * 本地题库毫秒级返回时看不出问题，但「本地拒绝→转读屏」这条路要 7.3 秒，
+     * 期间徽章不亮、进度条不动、正文空白 —— 用户原话就是「点了没反应」。
+     *
+     * 与 markVisionRunning 的区别：
+     *   · markVisionRunning：真在读屏（截图→大模型），文案是「正在识别题目…」
+     *   · startSearchRunning：搜题流程整体（可能只是本地检索），文案是「正在搜题…」
+     * 两者都启动同一个 ticker，由 [searchPhaseText] 决定文案。
+     */
+    private fun startSearchRunning(root: View) {
+        searchRunning = true
+        searchStartedAt = System.currentTimeMillis()
+        if (overlayStatus != "searching") overlayStatus = "searching"
+        // 按钮变淡防重复点击，但不改成「AI…」——那是读屏专属
+        root.findViewById<View>(R.id.btn_ai_vision)?.let { btn ->
+            btn.alpha = 0.55f
+            btn.isEnabled = false
+        }
+        startSearchTicker(root)
+    }
+
+    /** 结束搜题运行态（命中/未命中/Dart 侧终态推送时调用）。 */
+    private fun stopSearchRunning(root: View) {
+        searchRunning = false
+        stopSearchTicker(root)
+        root.findViewById<View>(R.id.btn_ai_vision)?.let { btn ->
+            btn.alpha = 0.95f
+            btn.isEnabled = true
+        }
+    }
+
+    /**
+     * 搜题进度：每秒刷新横幅文案 + 进度条。
+     *
+     * 与读屏 ticker 的区别：读屏有确定的 45s 硬顶，这里搜题流程没有固定上限
+     * （本地命中可能 50ms，转读屏可能 7s，外部接口可能 10s），所以进度条
+     * 用「渐近逼近 90%」而不是线性推进 —— 避免 2 秒就跑到满格却还在等。
+     */
+    private fun startSearchTicker(root: View) {
+        stopSearchTicker(root)
+        root.findViewById<View>(R.id.vision_progress_box)?.visibility = View.VISIBLE
+        val label = root.findViewById<View>(R.id.tv_vision_progress) as? TextView
+        val bar = root.findViewById<View>(R.id.vision_progress) as? android.widget.ProgressBar
+        val tick = object : Runnable {
+            override fun run() {
+                // 真读屏接管后由读屏 ticker 负责，这里让位
+                if (visionRunning) return
+                val elapsedMs = System.currentTimeMillis() - searchStartedAt
+                val s = (elapsedMs / 1000).toInt().coerceAtLeast(0)
+                label?.text = searchPhaseText(s)
+                // 渐近：1-(0.9)^(s+1) 之类，2s≈75%，5s≈88%，封顶 90%
+                val pct = (90 - 90.0 / (1.0 + s * 0.8)).toInt().coerceIn(5, 90)
+                bar?.progress = pct
+                if (s >= 60) {
+                    // 搜题流程 60s 无终态：不再无限转，给一句可操作的提示
+                    stopSearchTicker(root)
+                    searchRunning = false
+                    root.findViewById<View>(R.id.vision_progress_box)
+                        ?.visibility = View.VISIBLE
+                    label?.text = "搜题超时，可点 AI 按钮重试。"
+                    root.findViewById<View>(R.id.btn_ai_vision)?.let { btn ->
+                        btn.alpha = 0.95f
+                        btn.isEnabled = true
+                    }
+                    return
+                }
+                searchTickerHandler.postDelayed(this, 1000)
+            }
+        }
+        searchTickerRunnable = tick
+        searchTickerHandler.post(tick)
+    }
+
+    private fun stopSearchTicker(root: View) {
+        searchTickerRunnable?.let { searchTickerHandler.removeCallbacks(it) }
+        searchTickerRunnable = null
+        // 读屏 ticker 还在跑时不能藏横幅（它正用着）
+        if (!visionRunning) {
+            root.findViewById<View>(R.id.vision_progress_box)?.visibility = View.GONE
+        }
+    }
+
+    /** 搜题阶段文案（不含读屏专属措辞）。 */
+    private fun searchPhaseText(s: Int): String = when {
+        s < 1 -> "正在搜题…"
+        s < 4 -> "正在匹配本地题库…"
+        s < 15 -> "本地未命中，正在联系 AI 读屏…"
+        s < 45 -> "AI 正在联网识别，请稍候…"
+        else -> "仍在等待结果（网络较慢）…"
     }
 
     /**
@@ -3323,6 +3436,9 @@ class QuizAccessibilityService : AccessibilityService() {
             return
         }
         try {
+            // 2026-11-30：和 btn_search 一样，提交后就亮起运行态反馈。
+            // 这条路是自动捕获/试捕的主路径，覆盖绝大多数搜题场景。
+            accessibilityOverlayView?.let { startSearchRunning(it) }
             ch.invokeMethod("searchWithProbeText", mapOf("text" to question))
             toast("已提交搜题")
             // 保存当前框并退出区域模式，露出答案窗
@@ -4316,6 +4432,12 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
 
     private fun updateAccessibilityOverlayView() {
         val view = accessibilityOverlayView ?: return
+        // ⚠️ 2026-11-30：拿到终态（命中/未命中/歧义）就收掉搜题进度横幅。
+        // 原来只有「读屏超时」会清，命中/未命中都不会 —— 于是搜出答案后
+        // 底部那条橙色进度条还挂在那儿转，用户以为还在跑、不敢往下看答案。
+        if (overlayStatus != "searching" && overlayStatus != "retrying") {
+            if (searchRunning) stopSearchRunning(view)
+        }
         val qTv = view.findViewById<TextView>(R.id.tv_question)
         val aTv = view.findViewById<TextView>(R.id.tv_answer)
         val status = view.findViewById<View>(R.id.status_bar)
@@ -4331,13 +4453,24 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
         val a = rawAnswer.replace(Regex("\\s*\\[\\[SIM:\\d{1,3}]]"), "").trim()
         val isSearchingNow = overlayStatus == "searching"
         // 标题/摘要条已展示状态与相似度；内容区命中时只显示答案本身。
-        // 检索中：标题已有「新题 · 检索中」，正文与摘要条不再重复。
         // `retrying`：Dart 侧把「失败提示」原样带回来的重试态（2026-11-18 用户报障
         // 「AI 读屏不成功时提示闪烁一下就没了」）。它**不是** searching —— 正文
         // 必须保留上一条提示，只让徽章变成「重试中」，否则提示又是一闪而过。
         val isRetryingNow = overlayStatus == "retrying"
+        // ⚠️ 2026-11-30 优化（搜题时悬浮窗体验）：
+        //
+        // 旧实现 `isSearchingNow -> ""` 把正文**无条件清空**。可 Dart 侧在搜题
+        // 期间推送的恰恰是**唯一能解释当前状态的那句话**，例如本地题库拒绝作答时：
+        //   「本地题库有这题，但存了 3 种互相矛盾的答案（题干与选项完全相同、
+        //     题库没有题图，无法区分）。正在改问 AI 读屏，请稍候…」
+        // 实测这句 61 字被原生整段丢掉，用户在这 7.3 秒里只看到「题干 + 空白」，
+        // 观感就是「卡死了」。
+        //
+        // 新规则：searching 时正文**不清空**，而是显示 Dart 侧给的过程说明；
+        // 只有确实没给任何说明时才留空（避免与标题「新题 · 检索中」三重复）。
+        val searchingHint = if (isSearchingNow) a.trim() else ""
         val displayAnswer = when {
-            isSearchingNow -> ""
+            isSearchingNow -> searchingHint
             isRetryingNow -> buildMissDisplayAnswer(a)
             overlayStatus == "miss" -> buildMissDisplayAnswer(a)
             overlayStatus == "ambiguous" -> a.ifBlank { "存在多个候选，请手动确认" }
@@ -4350,19 +4483,23 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
         val isPlaceholderQuestion = overlayQuestion.isBlank()
         qTv?.alpha = if (isPlaceholderQuestion) 0.55f else 1.0f
         qTv?.setTextColor(if (isPlaceholderQuestion) 0xFF94A3B8.toInt() else 0xFF101828.toInt())
-        // 检索中清空正文，避免与标题三重复
-        if (isSearchingNow) {
-            aTv?.text = ""
-        } else {
-            // 兜底（用户 2026-11-18 报障「识别成功，没出答案」）：命中/歧义/重试任何
-            // 非检索态都**不许**把正文留空。空白正文会让画面只剩一个状态徽章，
-            // 用户无法区分「还没好」和「好了但没内容」。
-            val shown = if (displayAnswer.isBlank()) {
+        // 正文：searching 时显示 Dart 给的过程说明（上面 displayAnswer 已处理），
+        // 不再无条件清空。只有命中/歧义/重试任何非检索态**不许**把正文留空 ——
+        // 空白正文会让画面只剩一个状态徽章，用户无法区分「还没好」和「好了但没内容」。
+        val shown = if (displayAnswer.isBlank()) {
+            if (isSearchingNow) {
+                // 检索中且 Dart 没给说明：留空即可（标题栏已有「检索中」）。
+                ""
+            } else {
                 logDebug("answer text blank at render (status=$overlayStatus raw=${a.length})")
                 "没解析出可读答案，点 AI 重试或手动录入"
-            } else {
-                displayAnswer
             }
+        } else {
+            displayAnswer
+        }
+        if (shown.isEmpty()) {
+            aTv?.text = ""
+        } else {
             applyAnswerStyle(aTv, shown)
         }
         ensureAnswerOverlayFitsContent(view)
@@ -5114,27 +5251,53 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
 /**
  * miss 态悬浮窗正文拼接（纯函数，可单测，不依赖 Service 实例）。
  *
- * 根因（2026-09-18 用户截图定位）：
+ * 历史根因（2026-09-18 用户截图定位）：
  * Dart 侧 [visionMissHint] 推送的是完整句「未搜到答案。点右上角紫色 AI 按钮…」，
- * 旧内联逻辑走 else 分支拼成「完整句 + \n\n + 后半句」，
- * [applyAnswerStyle] 又把首行（含「答案」二字）染成主题色加粗，
- * 黑色后半行保留默认色 → 用户看到「紫色一行 + 黑色一行，内容重复」。
+ * 旧内联逻辑走 else 分支拼成「完整句 + \n\n + 后半句」，[applyAnswerStyle] 又把
+ * 首行染成主题色加粗，黑色后半行保留默认色 → 用户看到「紫色一行 + 黑色一行，
+ * 内容重复」。那次修复是「已含后缀就原样返回」，本函数保留该行为。
  *
- * 修复：当 firstLine 已包含指路后缀时，直接展示 firstLine，不再追加。
+ * ⚠️ 2026-11-30 优化：原来只会在首行后面硬拼一句指路，而首行常是 Dart 侧给的
+ * 失败原因（如「读屏失败：截图无响应」），两段挤在一起读起来像报错日志：
+ *
+ *     读屏失败：截图无响应
+ *
+ *     点右上角紫色 AI 按钮，用 AI 联网搜题。
+ *
+ * 现在把「原因」和「下一步」明确分开，并补一条备选路径（收录入题目的入口），
+ * 因为读屏失败时 AI 按钮往往也救不了 —— 用户需要的是「还能怎么搜」：
+ *
+ *     读屏失败：截图无响应
+ *
+ *     点右上角紫色 AI 按钮重试
+ *     或用 ⋯ 里的「录入题目」手动搜
+ *
+ * 原因缺失时只说后两段，不编造原因。
  *
  * @param rawAnswer 去掉 SIM marker 后的 overlayAnswers 文本（已 trim）。
  */
 internal fun missDisplayAnswer(rawAnswer: String): String {
-    val suffix = "点右上角紫色 AI 按钮，用 AI 联网搜题。"
     val firstLine = rawAnswer.lineSequence()
         .map { it.trim() }
         .firstOrNull { it.isNotEmpty() && !it.contains("相似度") }
-    return if (firstLine.isNullOrBlank() || firstLine == "未命中") {
-        "未搜到答案。$suffix"
-    } else if (firstLine.endsWith(suffix) || firstLine.contains(suffix)) {
-        firstLine
+
+    // 已经有了完整引导（旧路径拼过 suffix）时原样返回，避免重复堆叠。
+    val alreadyGuided = firstLine != null &&
+        (firstLine.contains("点右上角紫色 AI") || firstLine.contains("未搜到答案"))
+    if (alreadyGuided) return firstLine
+
+    val steps = "点右上角紫色 AI 按钮重试\n或用 ⋯ 里的「录入题目」手动搜"
+
+    // 原因行：去掉 Dart 侧可能带上的「未命中」纯占位，那没有信息量。
+    val reason = when {
+        firstLine.isNullOrBlank() -> ""
+        firstLine == "未命中" -> ""
+        else -> firstLine
+    }
+    return if (reason.isEmpty()) {
+        "未搜到答案\n\n$steps"
     } else {
-        "$firstLine\n\n$suffix"
+        "$reason\n\n$steps"
     }
 }
 
@@ -5162,7 +5325,13 @@ internal fun badgeState(
     matchIndex: Int,
     sim: Int?,
 ): OverlayBadge = when {
-    isSearchingNow -> OverlayBadge("读屏中", 0xFFF59E0B.toInt())
+    // ⚠️ 2026-11-30 优化：searching 不再一律叫「读屏中」。
+    // 本地题库检索（毫秒级）也叫 searching，写「读屏中」是错的 —— 用户会以为
+    // 正在联网等大模型，其实本地已经跑完了、根本没碰网络。
+    // 区分依据：`visionRunning` 才是「真在读屏」。这里签名拿不到它，改用
+    // 传入的 status 前缀（Dart 侧在真正读屏时用 `searching`，本地检索用
+    // `searching_bank`）。见 QuizPluginEntry 的 status 常量。
+    isSearchingNow -> OverlayBadge("检索中", 0xFFF59E0B.toInt())
     // 失败后同题的自动重试：徽章说「重试中」，正文仍保留上一条失败提示（不清空）。
     status == "retrying" -> OverlayBadge("重试中", 0xFFF59E0B.toInt())
     status == "ambiguous" && matchCount > 1 ->

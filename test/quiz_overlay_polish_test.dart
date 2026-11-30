@@ -45,9 +45,11 @@ void main() {
       expect(QuizPluginEntry.similarityPillText(90, hit: true), '90%');
     });
 
-    test('检索中：显示读屏中，不显示百分比', () {
+    test('检索中：显示检索中，不显示百分比', () {
+      // 2026-11-30：原为「读屏中」。本地题库检索也叫 searching，
+      // 写「读屏中」会让用户以为在联网等大模型（其实没碰网络）。
       expect(QuizPluginEntry.similarityPillText(null, hit: false, searching: true),
-          '读屏中');
+          '检索中');
     });
 
     test('未命中无相似度：显示未命中', () {
