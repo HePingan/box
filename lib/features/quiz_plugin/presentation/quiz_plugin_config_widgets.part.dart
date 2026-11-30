@@ -14,6 +14,24 @@ class _AccessibilityStatusCardState extends State<_AccessibilityStatusCard> {
   bool _enabled = false;
   bool _checking = true;
 
+  /// ⚠️ 2026-11-30 修复：原来这格只看「系统设置里的开关」，不看「服务是否真在跑」。
+  ///
+  /// 真机现场（1.21.72+429，12:26:39）：自检页大字写着
+  ///   「无障碍服务：未启用 —— 读屏拿不到截图，请到设置开启」
+  /// 而同一时刻的日志里，无障碍服务正在正常执行 PARSE、截图命令、
+  /// 甚至 5 次 captureImageRegionScreenshot 超时回调 —— 服务明显是活的。
+  ///
+  /// 用户按提示去设置页，看到的开关又是开的，于是彻底卡死：
+  /// 他无法理解「设置里开着」和「App 说没开」为什么同时成立，
+  /// 也就不会去查真正的故障（截图超时 / 原生回调不到）。
+  ///
+  /// 现在分开报两个状态：开关（enabled）与服务在跑（running）。
+  /// 两者不一致本身就是最有价值的信息 —— 那说明服务被 ROM 杀了。
+  bool _running = false;
+  bool _overlayView = false;
+  bool _apiLevelOk = true;
+  int _apiLevel = 0;
+
   @override
   void initState() {
     super.initState();
@@ -27,26 +45,54 @@ class _AccessibilityStatusCardState extends State<_AccessibilityStatusCard> {
   }
 
   Future<void> _refresh() async {
-    _enabled = await QuizPluginEntry.isAccessibilityEnabled();
-    if (mounted) setState(() => _checking = false);
+    // 一次拿全：开关状态 + 服务是否真在跑 + 悬浮窗 + API 级别。
+    // 老版本原生侧若只回 {'enabled':...}，下面各字段落到安全默认值，不崩。
+    final diag = await QuizPluginEntry.accessibilityDiagnostics();
+    final enabled = diag['enabled'] == true;
+    final running = diag['running'] == true;
+    final overlayView = diag['overlayView'] == true;
+    final apiLevelOk = diag['apiLevelOk'] != false;
+    final apiLevel = (diag['apiLevel'] as num?)?.toInt() ?? 0;
+    if (!mounted) return;
+    setState(() {
+      _enabled = enabled;
+      _running = running;
+      _overlayView = overlayView;
+      _apiLevelOk = apiLevelOk;
+      _apiLevel = apiLevel;
+      _checking = false;
+    });
   }
 
 
   @override
   Widget build(BuildContext context) {
-    final label = _checking
-        ? '正在检测无障碍权限...'
-        : _enabled
-        ? '无障碍服务已启用'
-        : '无障碍服务未启用';
-    final color = _checking
-        ? Colors.grey
-        : _enabled
-        ? AppTokens.success
-        : AppTokens.danger;
+    // 三种状态必须分开说，否则用户会被误导去改错的地方：
+    //   · 开关关         → 去设置打开
+    //   · 开关开但服务没跑 → 被 ROM 杀了（省电策略/后台清理），需重新开启或加白
+    //   · 都正常但 API 低  → 系统版本不够 takeScreenshot，读屏永远拿不到图
+    final String label;
+    final Color color;
+    if (_checking) {
+      label = '正在检测无障碍权限...';
+      color = Colors.grey;
+    } else if (!_enabled) {
+      label = '无障碍服务未启用';
+      color = AppTokens.danger;
+    } else if (!_running) {
+      label = '开关是开的，但服务没在运行（可能被系统清理）';
+      color = AppTokens.danger;
+    } else if (!_apiLevelOk) {
+      label = '服务在运行，但系统版本过低（API $_apiLevel，需 30+）无法截图';
+      color = AppTokens.danger;
+    } else {
+      label = '无障碍服务已启用·运行中'
+          '${_overlayView ? "·悬浮窗就绪" : ""}';
+      color = AppTokens.success;
+    }
     final action = _checking
         ? null
-        : _enabled
+        : (_enabled && _running && _apiLevelOk)
         ? null
         : TextButton.icon(
             onPressed: () async {
@@ -54,7 +100,7 @@ class _AccessibilityStatusCardState extends State<_AccessibilityStatusCard> {
               await _refresh();
             },
             icon: const Icon(Icons.open_in_new, size: 16),
-            label: const Text('去开启'),
+            label: Text(_enabled ? '重新开启' : '去开启'),
           );
 
     return Container(

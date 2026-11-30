@@ -816,16 +816,40 @@ class MainActivity : FlutterActivity() {
         "apiLevel" to Build.VERSION.SDK_INT,
     )
 
+    /**
+     * 系统设置里的无障碍开关是否指向本服务。
+     *
+     * ⚠️ 2026-11-30 修复：原来只按完整形式 `${packageName}/top.hpa888.box.QuizAccessibilityService`
+     * 做 `contains` 比对，**不认缩写形式**。
+     *
+     * Android 在 `ENABLED_ACCESSIBILITY_SERVICES` 里存的组件名，不同 ROM/系统版本
+     * 写法不一致：
+     *   · 完整：top.hpa888.box/top.hpa888.box.QuizAccessibilityService
+     *   · 缩写：top.hpa888.box/.QuizAccessibilityService     ← 只有包名 + 短类名
+     * 缩写形式不含完整串，`contains` 直接返回 false ⇒ 自检页报「未启用」，
+     * 而用户去设置页看开关明明是开的。这就是「设置里开着、App 说没开」的死结。
+     *
+     * 现在两种写法都认，并且逐项比对（用 ':' 分隔的多服务串），
+     * 不做宽泛的 contains —— 否则同包名下挂别的服务也会被误判成本服务已启用。
+     */
     private fun isAccessibilityServiceEnabled(): Boolean {
-        val service = "${packageName}/top.hpa888.box.QuizAccessibilityService"
-        try {
+        val cls = "top.hpa888.box.QuizAccessibilityService"
+        val shortForm = "$packageName/.QuizAccessibilityService"
+        val fullForm = "$packageName/$cls"
+        return try {
             val enabled = Settings.Secure.getString(
                 contentResolver,
                 Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-            )
-            return enabled?.contains(service) == true
+            ) ?: return false
+            enabled.split(':').any { entry ->
+                val e = entry.trim()
+                e.equals(fullForm, ignoreCase = true) ||
+                    e.equals(shortForm, ignoreCase = true) ||
+                    // 有些 ROM 大写类名或带额外空格
+                    e.replace(" ", "").equals(fullForm, ignoreCase = true)
+            }
         } catch (_: Exception) {
-            return false
+            false
         }
     }
 

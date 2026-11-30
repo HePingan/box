@@ -83,6 +83,14 @@ class OcrQuizParser {
     '剩余时间',
     '答题时长',
     '用时',
+    // ⚠️ 2026-11-30 补：真机单行 OCR 里题干和选项挤成一句时，
+    // 尾部会带上「您选择…」这类交互提示。它不在噪声表里就会被当成
+    // 第 5 个选项吞进去（真机实测 options 里多出一条「您选择」），
+    // 于是 oScore 被这个假选项拉低，明明命中的题也判不够格。
+    '您选择',
+    '请选择',
+    '我的选择',
+    '已选择',
   };
 
   /// 导航栏时间噪点：「倒计时40:10」「剩余时间 01:23」「用时 1:23:45」。
@@ -524,10 +532,86 @@ class OcrQuizParser {
   /// 上限过低会在遇到长选项时提前 break，导致整组选项判死后退回题干。
   static const int _maxBareOptionChars = 60;
 
+  /// 单行「题干 + 多个选项」切分（无障碍节点常把整题并成一行）。
+  ///
+  /// 形态（真机）：`题干？（空格）选项1 选项2 选项3 选项4 您选择…`
+  ///
+  /// 策略：找到题干结束位置（问号/填空标记），其后按空格切成若干段，
+  /// 至少 2 段、每段不超过 [_maxBareOptionChars] 才认。宁可返回 null
+  /// 也不能把题干本身切碎 —— 切错了会把题目找错，比找不到更糟。
+  static _QaSplit? _splitSingleLineQa(String line) {
+    final text = line.trim();
+    if (text.isEmpty) return null;
+
+    // 题干结束点：优先问号；其次填空标记 ___/（）之后
+    var cut = -1;
+    for (final ch in ['？', '?']) {
+      final i = text.indexOf(ch);
+      if (i > 0 && (cut < 0 || i < cut)) cut = i;
+    }
+    if (cut < 0) {
+      // 填空式：「……在___上安装防滑链等安全措施？」
+      // 没有问号时退到「____」后的第一个空格
+      final blank = RegExp(r'_{2,}').firstMatch(text);
+      if (blank != null) {
+        final sp = text.indexOf(' ', blank.end);
+        if (sp > 0) cut = sp - 1;
+      }
+    }
+    if (cut < 0 || cut >= text.length - 1) return null;
+
+    final head = text.substring(0, cut + 1).trim();
+    final rest = text.substring(cut + 1).trim();
+    if (head.isEmpty || rest.isEmpty) return null;
+    // 题干必须够像一句话，避免把「A 正确 B 错误」这种误判成题干
+    if (head.length < 8) return null;
+
+    final parts = rest
+        .split(RegExp(r'\s+'))
+        .map((e) => _cleanOptionNoise(e.trim()))
+        .where((e) => e.isNotEmpty)
+        .toList();
+    // 去掉尾部噪声（「您选择…」「本题答案」等）
+    while (parts.isNotEmpty && _isNoiseLine(parts.last)) {
+      parts.removeLast();
+    }
+    if (parts.length < 2 || parts.length > 6) return null;
+    // 每段都得像选项：不过长、不含冒号、不是字母前缀形态
+    for (final p in parts) {
+      if (p.length > _maxBareOptionChars ||
+          p.contains('：') ||
+          p.contains(':') ||
+          RegExp(r'^[A-DＡ-Ｄ][.、．:：]').hasMatch(p) ||
+          RegExp(r'答案|解析|技巧').hasMatch(p)) {
+        return null;
+      }
+    }
+    return _QaSplit(question: _cleanQuestion(head), options: parts);
+  }
+
   /// 识别「题干 + 紧接着 2~5 个无字母前缀的选项」结构。
   /// 典型：驾考宝典「xx 属于什么行为?」后接「违规行为/违章行为/违法行为/犯罪行为」。
   /// 返回 null 表示未命中。
   static _QaSplit? _splitQa(List<String> lines) {
+    // ⚠️ 2026-11-30 修复：单行全挤形态（`length == 1`）以前直接被下面
+    // `if (lines.length < 3) return null;` 拒绝，选项全丢。
+    //
+    // 真机证据（1.21.72+429，12:25:43/46）：
+    //   PARSE rawLines=8 lines=8 type=single_choice qLen=103 opts=0 sawOpt=false
+    //     q="机动车在山区冰雪覆盖的道路上行驶，应当采取在___上安装防滑链等安全措施？
+    //        被动轮 驱动轮 驱动轮和被动轮 备胎 您选择…"
+    //   PARSE ... qLen=98 opts=0 sawOpt=false
+    //     q="临时入境的机动车驾驶人在一个记分周期内记分满12分的，会受到什么处罚？
+    //        扣留机动车 注销临时机动车驾驶许可 吊销机动车驾…"
+    //
+    // 无障碍节点常把整道题的可见文本并成一行返回（题干 + 选项之间只有空格），
+    // 这时 `lines` 只有 1 条，`_splitQa` 直接 return null，随后
+    // `_splitInlineOptions`（只认 A./B. 前缀）也匹配不到 → opts=0。
+    // 搜索引擎拿不到选项，oScore 恒为 0，最终「不出题」。
+    if (lines.length == 1) {
+      final single = _splitSingleLineQa(lines.first);
+      if (single != null) return single;
+    }
     if (lines.length < 3) return null;
     // 找第一行程式：含问号/选择题尾词，且后面有 ≥2 短选项
     for (var i = 0; i < lines.length - 1; i++) {

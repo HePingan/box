@@ -4631,7 +4631,21 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
         val region = imageRegion
         if (region == null || region.isEmpty) { callback(null); return }
 
+        // ⚠️ 2026-11-30 修复（真机 12:26:05~12:26:11 连发 5 次全超时）：
+        //
+        // 旧实现直接 `Companion.currentRequestId = requestId`。当 Dart 侧在短时间内
+        // 连续发起多次截图（自动搜题重试、用户连点 AI 按钮），后一个请求会把
+        // currentRequestId 顶掉，于是**先前所有请求**的 onSuccess 里那句
+        //   finish(if (currentRequestId == requestId) bytes else null)
+        // 全部判为过期 → 回 null。而 Kotlin 的 6s 看门狗也在同一个 mainHandler 上
+        // 排队，5 个请求互相顶掉后，用户侧看到的就是「连续 5 次截图无响应（超时）」，
+        // 一次真图都没拿到 —— 这就是「AI 搜题时好时坏、大多时候不出题」。
+        //
+        // 正确做法：**不丢弃已在途的请求**。每个请求独立完成自己的回调，
+        // 由 Dart 侧用 requestId 决定采纳哪一份（它本来就有 _coordinator 做这件事）。
+        // currentRequestId 只用于「哪个是最新请求」的标记，不再作为回调是否作废的依据。
         Companion.currentRequestId = requestId
+
         // 同上：这次请求必须恰好完成一次回调，被顶掉也回 null，不静默丢弃。
         val answered = java.util.concurrent.atomic.AtomicBoolean(false)
         val finish: (ByteArray?) -> Unit = { bytes ->
@@ -4646,7 +4660,9 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
                     override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
                         val bytes = runCatching { encodePngWithRegion(screenshot, region) }.getOrNull()
                         try { screenshot.hardwareBuffer.close() } catch (_: Throwable) {}
-                        finish(if (Companion.currentRequestId == requestId) bytes else null)
+                        // 不再比对 currentRequestId：本次拿到的图就是本次请求的结果，
+                        // 是否采用由 Dart 侧的 _coordinator.accept(requestId) 决定。
+                        finish(bytes)
                     }
                     override fun onFailure(errorCode: Int) {
                         Log.w(TAG, "captureImageRegion failed code=$errorCode")
@@ -4709,8 +4725,11 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
                             screenshot.hardwareBuffer.close()
                         } catch (_: Throwable) {}
                         lastScreenshotBytes = bytes
-                        // 仍是最新请求 → 回传字节；已被顶掉 → 回 null（不留悬挂的等待）
-                        finish(if (Companion.currentRequestId == requestId) bytes else null)
+                        // ⚠️ 2026-11-30 修复：同 captureImageRegion 的问题 ——
+                        // 不再比对 currentRequestId 来丢弃结果。连续请求时后一个会把
+                        // 前一个顶掉，导致所有请求都回 null（实测连发 5 次全超时）。
+                        // 是否采用由 Dart 侧 _coordinator.accept(requestId) 决定。
+                        finish(bytes)
                     }
 
                     override fun onFailure(errorCode: Int) {
