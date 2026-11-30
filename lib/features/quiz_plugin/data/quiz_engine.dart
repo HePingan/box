@@ -557,7 +557,28 @@ class QuizEngine {
       }
 
       // 常规题干门槛 60；选项高度一致时允许题干最低 35 分入围，交给后续决胜。
-      if (qScore >= 60 || (qScore >= 35 && recallOptionScore >= 90)) {
+      //
+      // ⚠️ 2026-11-30 事故修正：**判断题不适用「选项救援」**。
+      //
+      // 真机日志（1.21.72+429，12:07:55）：
+      //   卷面「驾驶机动车在高速公路行驶时，要严格按照车载导航指示的车速行驶。」
+      //   MATCH score=88 q=38 o=100   ← 13 条候选，q 从 38 递减到 35，o 全是 100
+      //   MATCH 拒绝：并列最高分 + 选项集相同 + 答案互斥（cand=42 tied=7）
+      //   → 用户白等 7.3 秒 AI 读屏，悬浮窗最后显示「无结果」
+      //
+      // 为什么 q=38 的无关题能进来：判断题的选项就是「正确/错误」两项，
+      // 卷面一旦解析出 A/B，`_optionsScore` **恒为 100**。于是
+      // `qScore >= 35 && recallOptionScore >= 90` 这条「召回救援」规则
+      // 对判断题等于**完全没有门槛** —— 实测用卷面前 8 个 token 召回 776 条里，
+      // 有 105 条判断题候选，其中题干相似度只有 35~50% 的无关题
+      // （「驾驶机动车在前方路口，不得右转弯。」这类）全部涌入。
+      //
+      // 选项分对判断题**不携带任何区分信息**，拿它来降低题干门槛就是让
+      // 无关题冒充命中。真正的判断题命中题干分自然很高（上例正解 q=94）。
+      // 所以：判断题一律走正常门槛 60；只有非判断题才享受选项救援。
+      final rescueAllowed = !probeJudgement;
+      if (qScore >= 60 ||
+          (rescueAllowed && qScore >= 35 && recallOptionScore >= 90)) {
         byQuestion.add((
           item: item,
           qScore: qScore,
@@ -919,6 +940,29 @@ class QuizEngine {
           .toSet();
       final sameOptionSet = optionSets.length == 1;
       if (!hasAnyImageEvidence && sameOptionSet) {
+        // ⚠️ 2026-11-30 补：只有在「最高分确实够格」时才谈并列。
+        //
+        // 真机 12:07:55：cand=42 tied=7 topScore=91，可最高分的题干分只有
+        // q=38 —— 那根本不是「同一题的两个矛盾答案」，而是一堆**互不相干**
+        // 的判断题被选项分（恒 100）拉成同分。
+        //
+        // 判据：题干分最高的候选若连 60 都不到，说明这次读屏**没读到题库
+        // 里的这道题**，此时拒绝作答的措辞应是「题库无此题」，而不是
+        // 让用户以为「题库有题但答案矛盾、需要他去处理」。
+        // 直接返回空（上层转读屏/AI），不再报 tiedAnswers。
+        final bestQ = scored.first.qScore;
+        if (bestQ < 60) {
+          QuizDiag.warn(
+            QuizDiagStage.match,
+            '放弃：候选题干分过低，视为题库无此题（不是答案矛盾）',
+            fields: {
+              'cand': scored.length,
+              'bestQ': bestQ,
+              'probeOpts': probeOptNorm.length,
+            },
+          );
+          return const [];
+        }
         QuizDiag.warn(
           QuizDiagStage.match,
           '拒绝：并列最高分 + 选项集相同 + 答案互斥 + 无题图证据',
