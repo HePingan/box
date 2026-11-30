@@ -1141,9 +1141,30 @@ class QuizEngine {
     final lead = sortedByScore.length > 1
         ? sortedByScore.first.score - sortedByScore[1].score
         : 100;
-    final decisiveWinner = sortedByScore.isNotEmpty &&
-        sortedByScore.first.score >= 95 &&
-        lead >= 5;
+    // ⚠️ 2026-11-30 真机 21:07（用户截图「请人工确认 / 候选1：AEB / 候选2：BSD」）：
+    //
+    // 卷面「以下选项中，车辆自动刹车辅助系统的英文缩写是什么？」A AEB / B BSD / C FCW / D ACC
+    // 真实候选分数：
+    //   score=98  q=92  o=100   ← 正解 AEB
+    //   score=94  q=72  o=100   ← 靠「选项全对」把总分撑到 94，题干只对 72
+    //
+    // 旧判据只看「总分领先 ≥5」，这里 lead=4 ⇒ 判为不确定 ⇒ 端出两条让用户猜。
+    // 可第二名的高分**完全来自选项分**（四个英文缩写它全有），题干分 92 vs 72
+    // 差了整整 20 —— 这才是真正的区分信号。
+    //
+    // 教训与 16:54 那次判断题一模一样（判断题 oScore 恒 100，总分被拉平）：
+    // **当卷面选项齐备时，总分不携带区分信息，必须看题干分。**
+    //
+    // 新规则（满足任一即视为确定性赢家）：
+    //   ① 总分 ≥95 且总分领先 ≥5                     （原规则，保留）
+    //   ② 总分 ≥95 且**题干分领先 ≥10**               （选项分把总分拉平的情形）
+    //   ③ 总分 ≥95 且第二名总分 <90                   （第二名本身就不够格）
+    final firstEntry = sortedByScore.isNotEmpty ? sortedByScore.first : null;
+    final secondEntry = sortedByScore.length > 1 ? sortedByScore[1] : null;
+    final qLead = secondEntry == null ? 100 : firstEntry!.qScore - secondEntry.qScore;
+    final decisiveWinner = firstEntry != null &&
+        firstEntry.score >= 95 &&
+        (lead >= 5 || qLead >= 10 || (secondEntry != null && secondEntry.score < 90));
     final competingAnswerCount = decisiveWinner
         ? 1
         : selected
