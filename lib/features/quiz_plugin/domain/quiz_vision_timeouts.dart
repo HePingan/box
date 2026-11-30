@@ -55,4 +55,15 @@ class QuizVisionTimeouts {
   /// 点 AI 后无论内部卡在哪一步，流程都会在这个时限内结束（并把卡住的阶段写进
   /// 用户能看到的提示）。见 `quiz_plugin_entry.visionPhase` / `visionFlowTimeout`。
   static const Duration flow = Duration(seconds: 75);
+
+  /// 整条 OCR 兜底链路的总预算：截图 + 上传 + 解析 + 再检索。
+  ///
+  /// ⚠️ 2026-11-30 真机 20:41：用户「切换题目没反应，一直显示 OCR 识别中」。
+  /// 原来这条链路没有总时限 —— 截图 8s + 上传重试 + 再检索 45s 串起来，
+  /// 弱网下能挂一分多钟，屏幕上一直挂着「识别中」，看起来就是死掉了。
+  ///
+  /// 取 25s：足够一次正常截图（<1s）+ 一次 OCR 上传（~3s）+ 一次题库检索
+  /// （毫秒级），又远小于用户失去耐心的阈值。超时后**如实报错收尾**，
+  /// 绝不静默停留。
+  static const Duration ocrFallbackTotal = Duration(seconds: 25);
 }

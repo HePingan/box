@@ -906,6 +906,30 @@ class QuizPluginEntry {
     );
   }
 
+  /// 无障碍读到的这段文字，是否已经是**可用于题库匹配的真实题目**。
+  ///
+  /// ⚠️ 2026-11-30 真机 20:41：用户「我没有使用 OCR，一直用的无障碍读屏」，
+  /// 但屏幕长时间挂着「OCR 兜底识别中…」。
+  ///
+  /// 根因是 OCR 兜底只判 `config.ocrSearch` 开关，不判「这题是不是无障碍已经
+  /// 读到了」。OCR 的价值恰恰是**无障碍给不出文字时**的兜底；无障碍已经给出
+  /// 结构化题干时再走一遍「截图 → 上传 → 等网络」，只是白白让用户看着
+  /// 「识别中」干等，还会因为 OCR 更慢/更差把题搜得更糟。
+  ///
+  /// 判据（宁严勿宽：误判成「不是题」只会退回 OCR，不至于错答）：
+  ///   · 能解析出非空题干；
+  ///   · 且（选项 ≥2 项，或题干长度 ≥8 —— 判断题没有选项）。
+  @visibleForTesting
+  static bool looksLikeRealQuestion(String raw) {
+    if (OcrQuizParser.hasNoQuestionCandidate(raw)) return false;
+    final parsed = OcrQuizParser.parse(raw);
+    final q = parsed.question.trim();
+    if (q.isEmpty) return false;
+    if (parsed.options.length >= 2) return true;
+    if (q.length >= 8) return true;
+    return false;
+  }
+
   /// 单测接缝：直接问「这次未命中文案会不会被拦」。
   @visibleForTesting
   static bool debugMissPaintBlocked(String fingerprint) => _missPaintBlocked(fingerprint);
@@ -1601,7 +1625,21 @@ class QuizPluginEntry {
     }
 
     // OCR 截图链路（兜底）
-    if (config.ocrSearch) {
+    //
+    // ⚠️ 2026-11-30 真机 20:41：用户「切换题目没反应，一直显示 OCR 识别中，
+    // 而且我没有使用 OCR，一直用的是无障碍读屏」。
+    //
+    // 根因：这里只判 `config.ocrSearch`，**不管本次题目是不是无障碍刚刚读到的**。
+    // 用户开了 OCR（或旧配置里 ocrEnabled 被当成 ocrSearch 迁移过来），
+    // 于是一道无障碍文本本该被仔细匹配的题，也被拖进「截图 → 上传 OCR →
+    // 等网络」的链路，屏幕上长时间挂着「OCR 兜底识别中…」，看着就像卡死。
+    //
+    // 正确语义：**无障碍已经拿到了可用的结构化题目（题干 + 选项）时，
+    // OCR 是多余的一环** —— OCR 的价值恰恰是无障碍给不出文字时的兜底。
+    // 判据用「无障碍文本是否可匹配」而不是「OCR 开关是否打开」。
+    final accessibilityProvidedText =
+        config.accessibilityCapture && looksLikeRealQuestion(captured);
+    if (config.ocrSearch && !accessibilityProvidedText) {
       final ocrResult = await _tryOcrFallback(
         config,
         _engineForAutoSearch ??= QuizEngine(config: config),
@@ -2003,7 +2041,7 @@ class QuizPluginEntry {
     if (!_isCurrentRequest(requestGeneration, requestFingerprint)) return null;
     await _pushOverlay(
       question: '新题 · OCR 识别中…',
-      answers: 'OCR 兜底识别中…',
+      answers: '截图识别中…',
       displayMode: config.displayMode,
       status: 'searching',
       isSearching: true,
@@ -2012,6 +2050,58 @@ class QuizPluginEntry {
       fingerprint: requestFingerprint,
     );
 
+    // ⚠️ 2026-11-30（真机 20:41「一直显示 OCR 识别中」）：整条 OCR 兜底必须有
+    // 明确终点。原来截图 + 上传 + 重试串起来在弱网下能挂很久，屏幕就一直是
+    // 「识别中…」，用户以为卡死。这里给一个总预算，超了就如实报错收尾。
+    try {
+      return await _runOcrFallbackBody(
+        config,
+        engine,
+        seedOptions: seedOptions,
+        requestGeneration: requestGeneration,
+        requestFingerprint: requestFingerprint,
+      ).timeout(
+        QuizVisionTimeouts.ocrFallbackTotal,
+        onTimeout: () async {
+          QuizDiag.warn(QuizDiagStage.result, 'OCR 兜底总预算耗尽', fields: {
+            'budgetS': QuizVisionTimeouts.ocrFallbackTotal.inSeconds,
+          });
+          if (!_isCurrentRequest(requestGeneration, requestFingerprint)) {
+            return null;
+          }
+          await _pushMiss(
+            question: 'OCR 识别超时',
+            answers: '识别服务在规定时间内没返回。\n'
+                '这道题已改由无障碍文本直接匹配，不需要 OCR。\n'
+                '若确实需要 OCR，请检查网络后点 AI 重试。',
+            config: config,
+            fingerprint: requestFingerprint,
+          );
+          return null;
+        },
+      );
+    } catch (e) {
+      QuizDiag.warn(QuizDiagStage.result, 'OCR 兜底异常', fields: {'err': '$e'});
+      if (_isCurrentRequest(requestGeneration, requestFingerprint)) {
+        await _pushMiss(
+          question: 'OCR 识别失败',
+          answers: '$e',
+          config: config,
+          fingerprint: requestFingerprint,
+        );
+      }
+      return null;
+    }
+  }
+
+  /// [_tryOcrFallback] 的主体（抽出来是为了给它套总超时）。
+  static Future<QuizResult?> _runOcrFallbackBody(
+    QuizConfig config,
+    QuizEngine engine, {
+    required List<String> seedOptions,
+    required int requestGeneration,
+    required String requestFingerprint,
+  }) async {
     final bytes = await captureRegionScreenshot();
     if (!_isCurrentRequest(requestGeneration, requestFingerprint)) return null;
     if (bytes == null || bytes.isEmpty) {
