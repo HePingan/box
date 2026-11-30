@@ -892,6 +892,11 @@ class QuizPluginEntry {
     _lastMissFingerprint = fingerprint;
     _lastMissAnswers = answers;
     _lastMissAt = DateTime.now();
+    // ⚠️ 2026-11-30：同时登记「终结态」。这条提示意味着本次尝试彻底没答案，
+    // 自动扫描再扫到同一题时必须冷却，否则会陷入
+    //   searching → 拒绝(解释) → 读屏 7.3s → miss → 自动扫描 → retrying → 循环
+    // （真机徽章「重试中 → 未命中 → 重试中」反复闪的直接原因）。
+    _searchPolicy.recordTerminalFailure(stem: fingerprint, options: const []);
     await _pushOverlay(
       question: question,
       answers: answers,
@@ -1018,17 +1023,40 @@ class QuizPluginEntry {
     );
   }
 
-  /// 同题重复检索节流：委托给 QuizSearchPolicy（单一事实源）。
+  /// 该次请求是否应当跳过（节流）。委托给 QuizSearchPolicy（单一事实源）。
   ///
-  /// 只拦截「已有成功结果」的完全重复请求。首次请求失败/未完成时必须放行，
-  /// 否则冷启动时题库未加载完的首搜会连同紧随的重试一起被吞掉，
-  /// 悬浮窗永久停在「检索中」——这正是「第一题一直不出答案」的根因。
+  /// 原先只有 `shouldSuppressThrottled`，它只拦截「已有成功结果」的完全重复请求；
+  /// 首次请求失败/未完成时必须放行，否则冷启动时题库未加载完的首搜会连同紧随的
+  /// 重试一起被吞掉，悬浮窗永久停在「检索中」——这正是「第一题一直不出答案」的根因。
+  ///
+  /// ⚠️ 2026-11-30：新增「终结态冷却」。原来只有 `shouldSuppressThrottled`，
+  /// 而它在 `!_attemptSucceeded` 时无条件放行 —— 对「本地拒绝作答 + 读屏也失败」
+  /// 这类**永远不会成功**的题完全失效，于是自动扫描每一次都全量重跑：
+  ///
+  ///   searching → 拒绝(解释) → 7.3s 读屏 → miss → 自动扫描 → retrying → 循环
+  ///
+  /// 真机表现就是徽章「重试中 → 未命中 → 重试中」反复闪（19:01 截图）。
+  ///
+  /// 现在同题终结后进 20s 冷却，冷却内直接跳过（悬浮窗保留现有结论）。
+  /// 手动点 AI 按钮走 `manualVision`，不经过这里，随时可重试。
   static bool _shouldSkipDuplicateSearch(
     String question,
     String method,
     List<String> probeOptions,
   ) {
-    if (method == 'manualSearch') return false;
+    // 用户手动触发的搜索必须放行：他想再试一次是明确意图。
+    if (method == 'manualSearch' || method == 'searchWithProbeText') {
+      _searchPolicy.clearTerminalFailure();
+      return false;
+    }
+    if (_searchPolicy.inTerminalCooldown(
+      stem: question,
+      options: probeOptions,
+    )) {
+      QuizDiag.log(QuizDiagStage.throttle, '跳过：同题仍在终结态冷却窗口内',
+          fields: {'cooldownS': QuizSearchPolicy.terminalCooldown.inSeconds});
+      return true;
+    }
     return _searchPolicy.shouldSuppressThrottled(
       stem: question,
       options: probeOptions,
@@ -1286,6 +1314,8 @@ class QuizPluginEntry {
     required QuizResult result,
     String? imageHash,
   }) {
+    // 命中即解除终结态冷却：这题已经有答案了，不该再被冷却拦住。
+    _searchPolicy.clearTerminalFailure();
     final detail = result.answers.isEmpty ? '' : result.answers.first.text;
     final qScore =
         RegExp(r'相似度\s*[:：]?\s*(\d{1,3})').firstMatch(detail)?.group(1) ?? '0';

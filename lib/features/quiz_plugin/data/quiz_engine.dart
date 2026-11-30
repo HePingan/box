@@ -304,10 +304,26 @@ class QuizEngine {
           // 端出任一条都是 50% 概率给错。真库实证 40 组 / 86 条（2026-11-29）。
           // 与「候选爆炸」分开描述，因为用户看到的题只有 2 条，说「同题干 N 条」
           // 会让他以为是题库版本冲突。
+          //
+          // ⚠️ 2026-11-30 修正（真机 19:01 截图）：判断题也曾被这样说。
+          // 卷面是「A 正确 / B 错误」，题库有「正确」「错误」两条互斥，于是
+          // 悬浮窗显示「…题库未存题图，无法区分，请对照题图作答」。
+          // 可判断题**根本没有题图**，让用户去对照一张不存在的图只会更困惑。
+          //
+          // 判断题的答案空间是封闭的（正确/错误），歧义只能来自题库脏数据
+          // （同题干录了两条相反答案），因此措辞要指向「题库数据」而不是「缺图」。
+          final judgementOnly = probeOptions.isNotEmpty
+              ? _isJudgementOptionSet(probeOptions)
+              : _lastTiedAnswers.every(_isJudgementAnswer);
+          final errorText = judgementOnly
+              ? '该题在题库里录了 ${_lastTiedAnswers.length} 条互相相反的答案'
+                  '（判断题只有“正确/错误”，题库数据冲突，不是你的问题）。'
+                  '已改用 AI 读屏查证。'
+              : '该题在题库中有 ${_lastTiedAnswers.length} 种互斥答案'
+                  '（题干与选项完全相同，题库未存题图，无法区分），请对照题图作答';
           return QuizResult(
             question: question,
-            error: '该题在题库中有 ${_lastTiedAnswers.length} 种互斥答案'
-                '（题干与选项完全相同，题库未存题图，无法区分），请对照题图作答',
+            error: errorText,
             elapsedMs: stopwatch.elapsedMilliseconds,
             source: '本地题库',
             stemExplosion: true,
@@ -1475,6 +1491,40 @@ class QuizEngine {
   int debugQuestionScore(String hay, String target) =>
       _questionScore(hay, target);
 
+  /// 单测接缝：判断题答案空间判定。
+  @visibleForTesting
+  bool debugIsJudgementAnswer(String answer) => _isJudgementAnswer(answer);
+
+  /// 单测接缝：生成「答案互斥拒绝」文案，验证判断题/看图题措辞不同。
+  ///
+  /// 真机 19:01：判断题也被说成「题库未存题图，请对照题图作答」，而判断题
+  /// 根本没有题图 —— 这条接缝让措辞差异能被单测钉住。
+  @visibleForTesting
+  String debugConflictingAnswersText({
+    required String stem,
+    required List<QuizBankItem> items,
+    required List<String> probeOptions,
+  }) {
+    final answers = <String>{};
+    for (final it in items) {
+      if (QuizBankQualitySummary.normalizeStem(it.question) !=
+          QuizBankQualitySummary.normalizeStem(stem)) {
+        continue;
+      }
+      final a = it.correctAnswer.trim();
+      if (a.isNotEmpty) answers.add(a);
+    }
+    final judgementOnly = probeOptions.isNotEmpty
+        ? _isJudgementOptionSet(probeOptions)
+        : answers.every(_isJudgementAnswer);
+    return judgementOnly
+        ? '该题在题库里录了 ${answers.length} 条互相相反的答案'
+            '（判断题只有“正确/错误”，题库数据冲突，不是你的问题）。'
+            '已改用 AI 读屏查证。'
+        : '该题在题库中有 ${answers.length} 种互斥答案'
+            '（题干与选项完全相同，题库未存题图，无法区分），请对照题图作答';
+  }
+
   /// 卷面选项是否是判断题形态：恰好两项且都在「正确/错误」封闭集里。
   ///
   /// 判断题的答案空间是封闭的两个值，因此可以据此硬性判断
@@ -1487,6 +1537,19 @@ class QuizEngine {
     if (norm.length != 2) return false;
     const judgement = {'正确', '错误'};
     return norm.every(judgement.contains);
+  }
+
+  /// 单个答案值是否是判断题的答案空间（正确/错误/对/错/A/B）。
+  ///
+  /// 用途：卷面选项没读到（`probeOptions` 为空）时，仍要能判断「这组互斥答案
+  /// 是不是判断题的冲突」。真机 19:01 那张截图就是这种情况 —— 悬浮窗对一道
+  /// 判断题说「题库未存题图，请对照题图作答」，而判断题没有题图。
+  static bool _isJudgementAnswer(String answer) {
+    final a = QuizBankTextNormalizer.normalizeOption(answer)
+        .replaceAll(RegExp(r'^[A-DＡ-Ｄ][.、．:：]?\s*'), '')
+        .trim();
+    if (a.isEmpty) return false;
+    return const {'正确', '错误', '对', '错'}.contains(a);
   }
 
   /// 题库命中的答案是否可能落在卷面选项集里。

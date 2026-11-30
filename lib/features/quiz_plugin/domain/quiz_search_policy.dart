@@ -35,6 +35,84 @@ class QuizSearchPolicy {
   DateTime? _attemptAt;
   bool _attemptSucceeded = false;
 
+  /// ⚠️ 2026-11-30 新增：**已终结但没答案**的题（拒绝作答 + 读屏也失败）。
+  ///
+  /// 真机事故（1.21.75+432，19:01）：悬浮窗左上角徽章「重试中 → 未命中 →
+  /// 重试中」反复闪，正文一直是「该题在题库中有 2 种互斥答案…请对照题图作答」。
+  ///
+  /// 循环成因：
+  ///   ① 自动扫描发现题在屏幕上 → searching
+  ///   ② 本地题库返回「拒绝」（2 条互斥答案，题库无题图）→ 显示解释
+  ///   ③ 转 AI 读屏，7.3s 后失败 → miss「未命中」
+  ///   ④ 题还在屏幕上 → 自动扫描又触发 → searching
+  ///   ⑤ [_applyMissSticky] 把它降级成 retrying「重试中」（6s 窗口内同题）
+  ///   ⑥ 回到 ②  —— 永远转圈
+  ///
+  /// 老节流救不了这个循环：`shouldSuppressThrottled` 在 `!_attemptSucceeded`
+  /// 时直接 return false（「未成功必须放行重试」），而这类题**永远不会成功**。
+  ///
+  /// 新规则：同题在终结态之后进入冷却窗口，窗口内不重跑（悬浮窗保持现有结论）。
+  /// 冷却到期或换题才允许再试 —— 用户想立刻重试可以点 AI 按钮（走 manualVision，
+  /// 不受这里限制）。
+  String _terminalStem = '';
+  String _terminalOptions = '';
+  DateTime? _terminalAt;
+
+  /// 终结态冷却窗口。
+  ///
+  /// 取值依据：读屏最坏 45s 硬顶，但绝大多数失败在 8~15s 返回；20s 足够
+  /// 让用户看清结论并决定要不要手动点 AI。太短（3s）等于没拦，太长（60s）
+  /// 会让用户觉得「这题再也不搜了」。
+  static const Duration terminalCooldown = Duration(seconds: 20);
+
+  /// 标记「这题已经试过了，结论是没答案」。下次同题请求会被拦下。
+  void recordTerminalFailure({
+    required String stem,
+    required List<String> options,
+  }) {
+    final nextStem = stemFingerprint(stem);
+    if (nextStem.isEmpty) return;
+    _terminalStem = nextStem;
+    _terminalOptions = _optionsKey(options);
+    _terminalAt = clock();
+    QuizDiag.log(
+      QuizDiagStage.throttle,
+      'recordTerminalFailure',
+      fields: {
+        'stmt': nextStem.length > 24 ? '${nextStem.substring(0, 24)}…' : nextStem,
+        'cooldownS': terminalCooldown.inSeconds,
+      },
+    );
+  }
+
+  /// 同题是否仍在「终结态冷却窗口」内。
+  ///
+  /// 调用方据此跳过整轮检索并保留现有悬浮窗结论，避免徽章反复闪。
+  ///
+  /// 选项匹配规则：登记时若未带选项（`_pushMiss` 只知道题干），则**只按题干**
+  /// 匹配 —— 否则 `_optionsKey([])` 恒不等于真实选项 key，冷却检查永远不生效。
+  bool inTerminalCooldown({
+    required String stem,
+    required List<String> options,
+  }) {
+    final at = _terminalAt;
+    if (at == null) return false;
+    final nextStem = stemFingerprint(stem);
+    if (nextStem.isEmpty || nextStem != _terminalStem) return false;
+    // 登记时带了选项才比对选项（同题干不同选项是不同题，应放行）。
+    if (_terminalOptions.isNotEmpty && _optionsKey(options) != _terminalOptions) {
+      return false;
+    }
+    return clock().difference(at) < terminalCooldown;
+  }
+
+  /// 命中/用户手动重试时清掉终结态，让这题恢复正常搜索。
+  void clearTerminalFailure() {
+    _terminalStem = '';
+    _terminalOptions = '';
+    _terminalAt = null;
+  }
+
   /// 同题重复请求节流窗口。仅用于拦截「已有成功结果」的完全重复检索；
   /// 首次请求未成功时必须放行重试，否则悬浮窗会停在「检索中」。
   static const Duration attemptThrottleWindow = Duration(seconds: 3);
