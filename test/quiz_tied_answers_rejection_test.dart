@@ -92,10 +92,12 @@ void main() {
       );
       expect(r.isSuccess, isFalse);
       // 提示必须让用户知道该看图，否则他会以为题库坏了。
+      // 2026-11-30：文案改成分行短句（长句在窄窗里折成 4~5 行糊成色块），
+      // 判据从「题图」二字改为语义片段「图」+「分不出/定」。
       expect(
         r.error,
-        contains('题图'),
-        reason: '拒绝作答时必须引导用户对照题图，实际提示：${r.error}',
+        anyOf(contains('题图'), contains('图才能定')),
+        reason: '拒绝作答时必须引导用户看图，实际提示：${r.error}',
       );
       // 2026-11-29 口径：这是「拒绝」，不是「未命中」。
       expect(r.isRefused, isTrue,
@@ -123,7 +125,7 @@ void main() {
         isTrue,
         reason: '跳过本地匹配不等于"题库没有"：仍须报告"有这题但拒绝作答"',
       );
-      expect(r.error, contains('题图'));
+      expect(r.error, anyOf(contains('题图'), contains('图才能定')));
     });
 
     test('A2: 判断题孪生（正确/错误互斥）同样必须拒绝', () async {

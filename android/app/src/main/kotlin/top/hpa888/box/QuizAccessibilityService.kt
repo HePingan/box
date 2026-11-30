@@ -4508,7 +4508,15 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
         if (shown.isEmpty()) {
             aTv?.text = ""
         } else {
-            applyAnswerStyle(aTv, shown)
+            // ⚠️ 2026-11-30：未命中/拒绝提示走专用排版。
+            // 它们**不是答案**，绝不能被「像答案行」的启发式染成主题紫 + 加粗
+            // （真机 20:10：「该题在题库中有 2 种互斥答案…」因含「答案」二字
+            // 被整段提为 13sp 超粗紫色，用户反馈「两种颜色不好看」）。
+            applyAnswerStyle(
+                aTv,
+                shown,
+                isMiss = overlayStatus == "miss" || overlayStatus == "refused",
+            )
         }
         ensureAnswerOverlayFitsContent(view)
         applyAnswerOnlyVisibility(view)
@@ -4669,7 +4677,78 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
         return m.groupValues.getOrNull(1)?.toIntOrNull()
     }
 
-    private fun applyAnswerStyle(tv: TextView?, text: String) {
+    /// 首行超过这么多字就一定不是答案行（真答案是「答案：A」「A. 12分」这种短行；
+    /// 解释性文案必然长）。取 24：能容纳「答案：A. 吊销机动车驾驶证」这类完整行，
+    /// 又远小于拒绝原因那 60 多字。
+    private val ANSWER_LINE_MAX_LEN = 24
+
+    /// 一个 TextView 文本首行是否**真的是答案行**（「答案：A」「A. xxx」「A」）。
+    ///
+    /// ⚠️ 2026-11-30 真机 20:10 截图：原判据 `first.contains("答案")`，
+    /// 而失败提示是「该题在题库中有 2 种互斥**答案**」—— 含「答案」二字，
+    /// 于是整段 60 多字被当成答案行：加粗 + 染主题紫 + 提到正文最大字号，
+    /// 以 `#4F46E5` 的极粗字铺满整行，下方提示又用小灰字。
+    /// 用户原话：「字体排版显示不太好看，两种颜色不好看」。
+    ///
+    /// 正确判据必须是**形态**而不是关键词：
+    ///   · 整行就是单个选项字母（A / Ａ / B）；
+    ///   · 「答案」开头的短行，且冒号后只有选项字母或很短的内容；
+    ///   · 以选项字母 + 分隔符开头的短行（A. 12分）。
+    /// 只要首行超过 [ANSWER_LINE_MAX_LEN] 字就一律不算答案行 —— 真答案不会这么长，
+    /// 而解释性文案（拒绝原因、未命中提示）必然长。
+    private fun looksLikeAnswerLine(first: String): Boolean {
+        val t = first.trim()
+        if (t.isEmpty() || t.length > ANSWER_LINE_MAX_LEN) return false
+        // 单字母选项
+        if (t.matches(Regex("^[A-DＡ-Ｄ]$"))) return true
+        // 「答案：A」「答案:A. xxx」
+        if (t.startsWith("答案")) return true
+        // 「A. 12分」「A、正确」
+        if (t.matches(Regex("^[A-DＡ-Ｄ]\\s*[.、．:：].*"))) return true
+        return false
+    }
+
+    /// 未命中/拒绝提示的专用排版：**单色、统一字重、分级靠留白而不是靠颜色**。
+    ///
+    /// 用户反馈「两种颜色不好看」。原来首行紫色超粗 + 下方灰色小字，对比过强，
+    /// 60 字的解释被糊成一片色块。
+    ///
+    /// 现在的视觉结构（同一色系，只靠字重/透明度分层）：
+    ///   第 1 段  原因（`text_primary`，正常字重，13sp）
+    ///   空行
+    ///   第 2 段  下一步（`text_muted`，12sp，行首「›」做视觉引导，不用第二种强调色）
+    ///
+    /// 颜色只用一个基色 + 一个更淡的灰，避免「紫色块 + 灰字」的割裂感。
+    private fun applyMissStyle(tv: TextView, text: String) {
+        val primary = androidx.core.content.ContextCompat.getColor(
+            tv.context, top.hpa888.box.R.color.quiz_overlay_text_primary,
+        )
+        val muted = androidx.core.content.ContextCompat.getColor(
+            tv.context, top.hpa888.box.R.color.quiz_overlay_text_muted,
+        )
+        val span = android.text.SpannableString(text)
+        val n = text.length
+        // 空行位置切分：原因段 = 首个空行之前
+        val splitAt = text.indexOf("\n\n").let { if (it < 0) n else it }
+        span.setSpan(
+            android.text.style.ForegroundColorSpan(primary),
+            0, splitAt, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+        if (splitAt < n) {
+            span.setSpan(
+                android.text.style.ForegroundColorSpan(muted),
+                splitAt, n, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+            // 下一步两行比原因略小半档（12sp vs 13sp），保持层级但不跳动
+            span.setSpan(
+                android.text.style.RelativeSizeSpan(0.94f),
+                splitAt, n, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
+        tv.text = span
+    }
+
+    private fun applyAnswerStyle(tv: TextView?, text: String, isMiss: Boolean = false) {
         if (tv == null) return
         // 考试态优先可读性：答案两行使用更大的基础字号；普通态仍跟随字号设置。
         val baseSize = if (examMode) 16.5f else 13f
@@ -4678,12 +4757,19 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
             (if (examMode) 5 else 3) * resources.displayMetrics.density,
             1.0f,
         )
+        if (examMode) {
+            // 考试态大字卡：不套命中/未命中的引导样式，统一大字。
+            tv.text = text
+            return
+        }
+        if (isMiss) {
+            applyMissStyle(tv, text)
+            return
+        }
         // 首行若像「答案：A」或「A. xxx」则加粗首行
         val firstLineEnd = text.indexOf('\n').let { if (it < 0) text.length else it }
         val first = text.substring(0, firstLineEnd)
-        val looksLikeAnswer = first.contains("答案") ||
-            first.matches(Regex("^[A-DＡ-Ｄ][.、．:].*")) ||
-            first.matches(Regex("^[A-DＡ-Ｄ]$"))
+        val looksLikeAnswer = looksLikeAnswerLine(first)
         if (looksLikeAnswer && text.isNotBlank()) {
             val span = android.text.SpannableString(text)
             span.setSpan(
@@ -5307,23 +5393,28 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
  * @param rawAnswer 去掉 SIM marker 后的 overlayAnswers 文本（已 trim）。
  */
 internal fun missDisplayAnswer(rawAnswer: String): String {
-    val firstLine = rawAnswer.lineSequence()
+    // ⚠️ 2026-11-30：原来只取 `firstLine`，把 Dart 侧的多行解释截成一句。
+    // 现在拒绝原因本身就是分行短句（题库数据冲突/不怪你/正在改问 AI），
+    // 只取首行会把后两句丢掉，用户只看到半句话。
+    val body = rawAnswer.lineSequence()
         .map { it.trim() }
-        .firstOrNull { it.isNotEmpty() && !it.contains("相似度") }
+        .filter { it.isNotEmpty() && !it.contains("相似度") }
+        .joinToString("\n")
+        .trim()
 
     // 已经有了完整引导（旧路径拼过 suffix）时原样返回，避免重复堆叠。
-    val alreadyGuided = firstLine != null &&
-        (firstLine.contains("点右上角紫色 AI") || firstLine.contains("未搜到答案"))
-    if (alreadyGuided) return firstLine
+    val alreadyGuided = body.contains("点右上角紫色 AI") || body.contains("未搜到答案")
+    if (alreadyGuided) return body
 
-    val steps = "点右上角紫色 AI 按钮重试\n或用 ⋯ 里的「录入题目」手动搜"
+    val steps = "› 点右上角紫色 AI 按钮重试\n› 或用 ⋯ 里的「录入题目」手动搜"
 
-    // 原因行：去掉 Dart 侧可能带上的「未命中」纯占位，那没有信息量。
-    val reason = when {
-        firstLine.isNullOrBlank() -> ""
-        firstLine == "未命中" -> ""
-        else -> firstLine
-    }
+    // 原因段：去掉 Dart 侧可能带上的「未命中」纯占位，那没有信息量。
+    val reason = body
+        .lineSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() && it != "未命中" }
+        .joinToString("\n")
+        .trim()
     return if (reason.isEmpty()) {
         "未搜到答案\n\n$steps"
     } else {

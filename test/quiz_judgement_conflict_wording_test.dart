@@ -57,8 +57,8 @@ void main() {
       );
       // ignore: avoid_print
       print('[单选题冲突文案] $r');
-      expect(r, contains('题图'),
-          reason: '看图题确实需要对照题图，这条措辞要保留');
+      expect(r, anyOf(contains('题图'), contains('图才能定')),
+          reason: '看图题确实需要看原题的图，这条语义要保留');
     });
   });
 

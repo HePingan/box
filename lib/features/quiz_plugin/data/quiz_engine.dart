@@ -316,11 +316,12 @@ class QuizEngine {
               ? _isJudgementOptionSet(probeOptions)
               : _lastTiedAnswers.every(_isJudgementAnswer);
           final errorText = judgementOnly
-              ? '该题在题库里录了 ${_lastTiedAnswers.length} 条互相相反的答案'
-                  '（判断题只有“正确/错误”，题库数据冲突，不是你的问题）。'
-                  '已改用 AI 读屏查证。'
-              : '该题在题库中有 ${_lastTiedAnswers.length} 种互斥答案'
-                  '（题干与选项完全相同，题库未存题图，无法区分），请对照题图作答';
+              ? '题库里录了 ${_lastTiedAnswers.length} 条相反的答案\n'
+                  '判断题只有「正确/错误」，是题库数据冲突\n'
+                  '不怪你，正在改问 AI'
+              : '题库里有 ${_lastTiedAnswers.length} 条互斥答案\n'
+                  '题干和选项都一样，靠文字分不出对错\n'
+                  '需要看原题的图才能定';
           return QuizResult(
             question: question,
             error: errorText,
@@ -1518,11 +1519,12 @@ class QuizEngine {
         ? _isJudgementOptionSet(probeOptions)
         : answers.every(_isJudgementAnswer);
     return judgementOnly
-        ? '该题在题库里录了 ${answers.length} 条互相相反的答案'
-            '（判断题只有“正确/错误”，题库数据冲突，不是你的问题）。'
-            '已改用 AI 读屏查证。'
-        : '该题在题库中有 ${answers.length} 种互斥答案'
-            '（题干与选项完全相同，题库未存题图，无法区分），请对照题图作答';
+        ? '题库里录了 ${answers.length} 条相反的答案\n'
+            '判断题只有「正确/错误」，是题库数据冲突\n'
+            '不怪你，正在改问 AI'
+        : '题库里有 ${answers.length} 条互斥答案\n'
+            '题干和选项都一样，靠文字分不出对错\n'
+            '需要看原题的图才能定';
   }
 
   /// 卷面选项是否是判断题形态：恰好两项且都在「正确/错误」封闭集里。

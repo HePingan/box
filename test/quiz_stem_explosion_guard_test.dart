@@ -80,8 +80,9 @@ void main() {
         reason: '243 条同题干标志题未被识别为「候选爆炸」');
     expect(r.answers, isEmpty,
         reason: '爆炸场景仍返回了 ${r.answers.length} 条候选，会误导用户');
-    expect(r.error, contains('题图'),
-        reason: '提示语未引导用户对照题图作答');
+    // 2026-11-30：文案改分行短句，判据放宽到「题图 / 图才能定」两种写法
+    expect(r.error, anyOf(contains('题图'), contains('图才能定')),
+        reason: '提示语未引导用户看图（实际：${r.error}）');
   });
 
   test('护栏不误伤：同题干变体少（<阈值）的限速题仍正常决胜', () async {

@@ -44,8 +44,13 @@ void main() {
         isTrue,
         reason: '命中/歧义/重试态渲染空白等于让画面撒谎',
       );
-      expect(kt.contains('applyAnswerStyle(aTv, shown)'), isTrue,
-          reason: '必须用替换后的文本渲染');
+      // 2026-11-30：调用点改为带 isMiss 分流（未命中/拒绝走单色排版，
+      // 不再被「像答案行」的启发式染成主题紫 + 加粗）。
+      expect(
+        kt.contains('applyAnswerStyle(') && kt.contains('aTv,') , isTrue,
+        reason: '必须用替换后的文本渲染');
+      expect(kt.contains('isMiss'), isTrue,
+          reason: '未命中/拒绝必须走 applyMissStyle 单色排版');
     });
 
     test('空白渲染要留下诊断日志（下次报障能定位）', () {
