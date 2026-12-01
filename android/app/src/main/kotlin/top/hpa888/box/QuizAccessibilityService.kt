@@ -77,6 +77,15 @@ class QuizAccessibilityService : AccessibilityService() {
         private const val KEY_PRE_EXAM_GEOMETRY = "quiz_pre_exam_geometry"
         /** 考试窗记忆位置 "x,y"（P1-1：与普通模式位置分离，互不污染）。 */
         private const val KEY_EXAM_GEOMETRY = "quiz_exam_geometry"
+        /**
+         * 考试窗「用户手拉过的尺寸」。
+         *
+         * 2026-12-01：用户要求「悬浮窗可以手动拖拽放大缩小」。考试窗原先只能
+         * 用三档预设（小/标准/大），拉一下就没了 —— 因为 ACTION_UP 里
+         * `if (!examMode)` 根本不保存。现独立分键存储：与普通窗尺寸、考试窗
+         * 位置都不互相污染（同 [KEY_EXAM_GEOMETRY] 的口径）。
+         */
+        private const val KEY_EXAM_SIZE = "quiz_exam_size"
         private const val KEY_EXAM_OVERLAY_SIZE = "quiz_exam_overlay_size"
         /**
          * 手动开关考试模式的持久化标志。
@@ -846,7 +855,27 @@ class QuizAccessibilityService : AccessibilityService() {
         }
         val eventPkg = event.packageName?.toString().orEmpty()
         val pkg = resolveForegroundPackageForAutoExam(eventPkg)
-        if (pkg.isBlank() || pkg == lastForegroundPkg) return false
+        if (pkg.isBlank()) return false
+        // ⚠️ 2026-12-01 真机（用户报「考试模式的悬浮窗有时不会生效」）：
+        //
+        // 原来这里是 `if (pkg == lastForegroundPkg) return false` ——
+        // **只有包名变化才重算**。但驾考类 App 的「练习模式 → 考试模式」切换
+        // 是**同一个包内的页面切换**，包名不变 ⇒ 永远不重算 ⇒ 考试模式进不去。
+        // 用户看到的就是「有时候生效（换了 App 就生效）、有时候不生效（App 内翻页）」
+        // 这种随机现象。
+        //
+        // 判据改为「是否需要重算」而不是「包名是否变了」：
+        //   · 包名变了            → 一定要重算
+        //   · 自动考试开关刚被打开 → 一定要重算（否则要等下次切 App 才生效）
+        //   · 当前不在考试态、但该包命中白名单 → 重算（App 内切到考试页）
+        //   · 当前在考试态、但开关已关 → 重算（及时退出）
+        // 节流仍在（throttled 分支），不会因同题动画一秒几十条事件而抖动。
+        val pkgChanged = pkg != lastForegroundPkg
+        val configEnabled = isAutoExamConfigEnabled()
+        val inWhitelist = shouldAutoExamForPackage(pkg)
+        val wantExam = configEnabled && inWhitelist
+        val needRecheck = pkgChanged || (!examMode && wantExam) || (examMode && !wantExam)
+        if (!needRecheck) return false
         lastForegroundPkg = pkg
         handleForegroundPackage(pkg)
         return true
@@ -964,12 +993,38 @@ class QuizAccessibilityService : AccessibilityService() {
      */
     private fun examOverlayDimensions(): Pair<Int, Int> {
         val dm = resources.displayMetrics
+        // ⚠️ 2026-12-01：考试窗现在也支持右下手柄缩放（用户要求「可手动放大缩小」）。
+        // 用户拉过的尺寸优先于三档预设 —— 否则每进一次考试模式，手拉的尺寸
+        // 就被三档覆盖，手柄等于白用。
+        val saved = loadExamSize()
+        if (saved != null) {
+            val minW = (OverlayGeometryPolicy.EXAM_MIN_WIDTH_DP_PUBLIC * dm.density).toInt()
+            val minH = (OverlayGeometryPolicy.EXAM_MIN_HEIGHT_DP_PUBLIC * dm.density).toInt()
+            return saved.first.coerceIn(minW, dm.widthPixels) to
+                saved.second.coerceIn(minH, (dm.heightPixels * 0.9f).toInt())
+        }
         return OverlayGeometryPolicy.examSize(
             screenW = dm.widthPixels,
             screenH = dm.heightPixels,
             density = dm.density,
             preference = examOverlaySizePreference(),
         )
+    }
+
+    /** 考试窗「用户手拉过的尺寸」持久化（与普通窗尺寸分键，互不污染）。 */
+    private fun saveExamSize(w: Int, h: Int) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_EXAM_SIZE, "$w,$h")
+            .apply()
+    }
+
+    /** 读取考试窗手拉尺寸；无记录返回 null → 回落到三档预设。 */
+    private fun loadExamSize(): Pair<Int, Int>? {
+        val raw = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_EXAM_SIZE, null) ?: return null
+        val p = raw.split(',').mapNotNull { it.trim().toIntOrNull() }
+        if (p.size < 2 || p[0] <= 0 || p[1] <= 0) return null
+        return p[0] to p[1]
     }
 
     private fun applyExamOverlayDimensions(
@@ -2677,10 +2732,18 @@ class QuizAccessibilityService : AccessibilityService() {
                 resizeCommitter(view, wm, params).flush(
                     OverlayGeometry(params.x, params.y, params.width, params.height),
                 )
-                // 考试模式拖拽不写坏「正常大窗」持久化；退出考试时用 preExamGeometry 恢复
+                // ⚠️ 2026-12-01：原来这里 `if (!examMode)` —— 考试模式下缩放
+                // **不保存**，用户每道题都要重新拉一次，很容易被当成「缩放手柄没用」。
+                //
+                // 现在的语义：
+                //   · 普通模式 → 存到常规键（下次启动沿用）
+                //   · 考试模式 → 存到独立的考试键（退出考试不影响普通窗尺寸）
+                // 两套键互不污染，与 examPosition / saveExamPosition 的口径一致。
                 if (!examMode) {
                     saveOverlaySize(params.width, params.height)
                     saveOverlayPosition(params.x, params.y)
+                } else {
+                    saveExamSize(params.width, params.height)
                 }
                 false
             }

@@ -44,12 +44,35 @@ object OverlayGeometryPolicy {
     /** 与 `QuizAccessibilityService.OVERLAY_MIN_HEIGHT_DP` 同口径。 */
     const val MIN_HEIGHT_DP = 140
 
-    /** 大窗默认：屏宽比例。2026-09-18 用户要求「窗口往小、少挡题」：0.94→0.80。 */
-    private const val DEFAULT_WIDTH_RATIO = 0.80f
-    /** 大窗默认：高度 = 宽度 × 该系数。 */
-    private const val DEFAULT_HEIGHT_RATIO_OF_WIDTH = 0.9f
-    /** 默认高度不得低于屏高的该比例。2026-09-18 缩小：0.55→0.42（少挡题面）。 */
-    private const val DEFAULT_MIN_HEIGHT_RATIO_OF_SCREEN = 0.42f
+    /**
+     * 大窗默认：屏宽比例。
+     *
+     * 2026-09-18 用户要求「窗口往小、少挡题」：0.94→0.80。
+     * 2026-12-01 用户再次反馈「悬浮窗太大了，会遮挡题目」并附截图：
+     * 窗宽占满整屏、盖住选项 C/D。0.80→**0.62**。
+     *
+     * 取舍依据（截图实测）：4 选项单选题的选项区通常占屏宽 90%、
+     * 宽度收到约 6 成时答案仍能一行放完（「答案：让右方道路车辆先行」= 14 字，
+     * 9sp × 14 ≈ 126dp，加内边距远小于 0.62×360=223dp），
+     * 而遮挡面积下降约 40%。用户若要更大，右下手柄随时可拉。
+     */
+    private const val DEFAULT_WIDTH_RATIO = 0.62f
+    /**
+     * 大窗默认：高度 = 宽度 × 该系数。
+     *
+     * 2026-12-01：0.9→**0.52**。答案卡片是「两行文字」的形态，不需要接近方形；
+     * 高度只跟着内容走更有用（[Reason.CONTENT_FIT]），默认值取小避免空一大片。
+     */
+    private const val DEFAULT_HEIGHT_RATIO_OF_WIDTH = 0.52f
+    /**
+     * 默认高度不得低于屏高的该比例。
+     *
+     * 2026-09-18 缩小：0.55→0.42。
+     * 2026-12-01 再缩：0.42→**0.26**。0.42 在 2800px 屏上是 1176px ≈ 336dp，
+     * 比答案正文实际需要的高度大一倍以上，**纯粹在挡题**。
+     * 0.26 仍能容纳「标题栏 36dp + 3 行答案 + 底部按钮」，且不挡选项区。
+     */
+    private const val DEFAULT_MIN_HEIGHT_RATIO_OF_SCREEN = 0.26f
     /** 内容自适应时，窗口高度上限 = 屏高 × 该系数。 */
     private const val CONTENT_FIT_MAX_HEIGHT_RATIO = 0.92f
 
@@ -78,8 +101,13 @@ object OverlayGeometryPolicy {
     /** 考试窗最小可读高度（dp）。 */
     private const val EXAM_MIN_HEIGHT_DP = 120
 
+    /** [EXAM_MIN_WIDTH_DP] 的对外只读副本：供 service 夹取「用户手拉过的考试窗尺寸」。 */
+    const val EXAM_MIN_WIDTH_DP_PUBLIC = EXAM_MIN_WIDTH_DP
+    /** [EXAM_MIN_HEIGHT_DP] 的对外只读副本。 */
+    const val EXAM_MIN_HEIGHT_DP_PUBLIC = EXAM_MIN_HEIGHT_DP
+
     /**
-     * 「紧凑卡片」迁移 schema（2026-09-19）。
+     * 「紧凑卡片」迁移 schema（2026-09-19，2026-12-01 提升到 9）。
      *
      * 0.80 新默认（ab80376）上线后用户仍报「窗大」：prefs 里躺着旧时代
      * SAVED 尺寸，[Reason.SAVED] 优先级高于 [Reason.DEFAULT]，新默认
@@ -88,10 +116,16 @@ object OverlayGeometryPolicy {
      * 唯一能让新默认落地的手段。
      *
      * ⚠️ 吸取 v4/v5/v6「一次性迁移」教训：这里清的是**尺寸记忆**而非
-     * 强设新值；清除后 `loadOverlaySize` 走 [Reason.DEFAULT]（0.80 口径），
-     * 用户手拖仍会正常保存（schema 已 ≥8 不再清）。仅清一次、代价可控。
+     * 强设新值；清除后 `loadOverlaySize` 走 [Reason.DEFAULT]（0.62 口径），
+     * 用户手拖仍会正常保存（schema 已 ≥9 不再清）。仅清一次、代价可控。
+     *
+     * 2026-12-01 升到 9 的原因（用户截图「悬浮窗太大了，会遮挡题目」）：
+     * 8 时代保存的值是 0.80 口径的（屏宽 80%），它属于 [Reason.SAVED]，
+     * 优先级高于每一次新默认。若不升 schema，把 DEFAULT 从 0.80 改到 0.62
+     * **对老用户完全不生效** —— 正是 2026-09 那五连报的翻版。
+     * 清一次让 0.62 落地；此后用户拉过的手柄尺寸照常记忆。
      */
-    const val COMPACT_SIZE_SCHEMA = 8
+    const val COMPACT_SIZE_SCHEMA = 9
 
     /**
      * schema 低于 [COMPACT_SIZE_SCHEMA] 的历史保存尺寸应清除一次，

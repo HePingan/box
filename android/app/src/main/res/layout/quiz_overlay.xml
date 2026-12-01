@@ -459,19 +459,28 @@
             android:contentDescription="展开" />
     </LinearLayout>
 
-    <!-- 右下角缩放手柄 -->
+    <!-- 右下角缩放手柄。
+         2026-12-01：用户报「悬浮窗太大遮挡题目」+ 要求「可以手动拖拽放大缩小」。
+         原来 handle 已存在但**视觉上几乎没有提示**（36dp 图标 + 8dp padding +
+         alpha 0.95），贴在深色窗体右下角很容易被当成装饰。现改为：
+           · 44dp 触控区（≥ 系统推荐最小 48dp 的 92%，再靠 padding 补足手指余量）
+           · 带圆形底色 + 白色描边，与窗体形成对比
+           · 三条斜线图标，方向明确（右下 = 拉大）
+         仍然只在展开态显示（折叠/隐藏圆点时 GONE）。 -->
     <ImageView
         android:id="@+id/resize_handle"
-        android:layout_width="36dp"
-        android:layout_height="36dp"
+        android:layout_width="44dp"
+        android:layout_height="44dp"
         android:layout_gravity="bottom|end"
-        android:padding="8dp"
+        android:layout_margin="2dp"
+        android:padding="11dp"
         android:src="@drawable/ic_resize_handle"
         android:tint="#4F46E5"
         android:background="@drawable/quiz_resize_handle_bg"
-        android:alpha="0.95"
+        android:alpha="1.0"
         android:scaleType="fitCenter"
-        android:contentDescription="缩放" />
+        android:elevation="12dp"
+        android:contentDescription="拖动缩放窗口大小" />
 
     <!-- 兼容旧代码：隐藏的 font 按钮 id，避免 findViewById 全改 -->
         <ImageButton

@@ -88,14 +88,17 @@ void main() {
       );
     });
 
-    test('默认尺寸按 dp 计算且宽度取屏宽 80%', () {
+    test('默认尺寸按 dp 计算且宽度取屏宽 62%', () {
       // 2026-09-15 修订：公式已抽到 OverlayGeometryPolicy（P0-1）。断语义不再断位置。
       // 2026-09-18 修订：宽比例 0.94 → 0.80（用户拍板缩窗、减少遮挡）。
+      // 2026-12-01 修订：0.80 → 0.62。用户截图实证 0.80 在真机上「占满整屏、
+      //   盖住选项 C/D」，再次要求缩小。同时右下手柄可随时拉大，所以默认值
+      //   应当站在「不挡题」这一侧。
       // ⚠️ 再调 DEFAULT_WIDTH_RATIO 时本断言须同步更新（值锁是预期行为）。
       expect(
-        RegExp(r'DEFAULT_WIDTH_RATIO\s*=\s*0\.80f').hasMatch(policy),
+        RegExp(r'DEFAULT_WIDTH_RATIO\s*=\s*0\.62f').hasMatch(policy),
         isTrue,
-        reason: '宽度按屏宽 80% 取值（v264 起缩窗契约）',
+        reason: '宽度按屏宽 62% 取值（2026-12-01 缩窗契约，替代 0.80）',
       );
       expect(
         RegExp(r'coerceAtMost\(input\.screenW\)').hasMatch(policy),
@@ -104,14 +107,17 @@ void main() {
       );
     });
 
-    test('默认高度下限为屏高 42%，不再被固定小上限卡死', () {
+    test('默认高度下限为屏高 26%，不再被固定小上限卡死', () {
       // 2026-09-18 修订：默认高下限 0.55 → 0.42（用户拍板缩窗、减少遮挡）。
+      // 2026-12-01 修订：0.42 → 0.26。0.42 在 2800px 屏上 = 1176px ≈ 336dp，
+      //   比答案正文实际需要的高度大一倍以上，纯挡题。窗口现在有
+      //   Reason.CONTENT_FIT（按内容自适应）+ 右下手柄，默认值不必留余量。
       // ⚠️ 再调 DEFAULT_MIN_HEIGHT_RATIO_OF_SCREEN 时本断言须同步更新。
       expect(
-        RegExp(r'DEFAULT_MIN_HEIGHT_RATIO_OF_SCREEN\s*=\s*0\.42f')
+        RegExp(r'DEFAULT_MIN_HEIGHT_RATIO_OF_SCREEN\s*=\s*0\.26f')
             .hasMatch(policy),
         isTrue,
-        reason: '高度按屏高 42% 起（v264 起缩窗契约）',
+        reason: '高度按屏高 26% 起（2026-12-01 缩窗契约，替代 0.42）',
       );
     });
   });
