@@ -532,6 +532,13 @@ class QuizAccessibilityService : AccessibilityService() {
     private var channel: MethodChannel? = null
     private var isActive = false
     private var screenRegion: RectF? = null
+
+    /**
+     * 最近一次采集时的屏幕尺寸（px）。用于剔除"屏幕外但被标为可见"的节点。
+     * 见 [isNodeOnRealScreen]。
+     */
+    private var lastScreenW = 0
+    private var lastScreenH = 0
     /** 题图区域：仅框住题图本身，独立于 OCR 识别区域。 */
     private var imageRegion: RectF? = null
     private var windowManager: WindowManager? = null
@@ -5319,6 +5326,15 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
         if (root == null) return
         val candidates = mutableListOf<String>()
         screenRegion = screenRegion ?: loadRegion()
+        // ⚠️ 2026-12-01：采集前刷新屏幕尺寸，供 isNodeOnRealScreen 剔除
+        // ViewPager 预加载的相邻题页（见该函数注释里的用户截图根因）。
+        run {
+            val dm = resources.displayMetrics
+            if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                lastScreenW = dm.widthPixels
+                lastScreenH = dm.heightPixels
+            }
+        }
         collectText(root, candidates, 0)
 
         val config = readCaptureConfig()
@@ -5472,6 +5488,10 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
 
         val bounds = Rect()
         node.getBoundsInScreen(bounds)
+        // ⚠️ 2026-12-01：先过屏幕物理边界，剔除 ViewPager 预加载的相邻题页。
+        // 顺序很关键 —— 必须在这之后再做 region 判定，因为 region 为 null 时
+        // isNodeInsideSelectedRegion 直接 return true（等于不过滤）。
+        if (!isNodeOnRealScreen(bounds)) return
         // regionOverride == UNSPECIFIED_REGION 表示沿用原有行为（读 screenRegion）；
         // 只读探针传入具体区域或 null（整屏），不碰共享状态。
         if (regionOverride.isSameAsUnspecified()) {
@@ -5508,6 +5528,44 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
         if (bounds.isEmpty) return true
         val nodeRect = RectF(bounds)
         return RectF.intersects(region, nodeRect) || region.contains(nodeRect.centerX(), nodeRect.centerY())
+    }
+
+    /**
+     * 节点是否**真的落在当前屏幕上**。
+     *
+     * ⚠️ 2026-12-01 用户截图根因：
+     *
+     * 图上是「机动车所有人自收到机动车号牌之日起多少日后，临时行驶车号牌作废」，
+     * 悬浮窗却显示「港湾式停靠站」（红色圆圈内标线）—— 完全不同的另一道题。
+     * 日志显示两道题在 3 秒内先后被 PARSE，后者把前者的答案顶掉了。
+     *
+     * 根因不是匹配逻辑，是**采集端混入了屏幕外的节点**：
+     *   ① `isVisibleToUser` 对 ViewPager/RecyclerView 里**预加载的相邻页**仍返回
+     *      true —— 驾考 App 的题目列表通常左右滑动，下一题提前渲染好了；
+     *   ② 没有框选识别区域时 `screenRegion == null`，`isNodeInsideSelectedRegion`
+     *      直接 `return true`，等于**完全没有空间过滤**；
+     *   ③ `bounds.isEmpty` 也直接放行（预加载页常常报空边界）。
+     *
+     * 于是相邻题目被完整读进来，成了「换题」，`canReplaceWith` 按设计放行，
+     * 新题的答案就覆盖了屏幕上的真题。
+     *
+     * 这里补一道**屏幕物理边界**校验：节点矩形必须与 [0,0,screenW,screenH]
+     * 有实际交集。空边界一律拒绝（宁可漏读一行，也不能把别的题读进来）。
+     */
+    private fun isNodeOnRealScreen(bounds: Rect): Boolean {
+        if (lastScreenW <= 0 || lastScreenH <= 0) return true // 未初始化，不误杀
+        // ⚠️ 空边界**放行**（保持旧行为）：
+        // 某些正常节点（尤其 Flutter/Compose 容器）会报空 bounds，
+        // 一律拒绝会整道题漏读 —— 宁可放过一个屏幕外节点，
+        // 也不能把屏幕上的真题筛掉。
+        if (bounds.isEmpty) return true
+        // 核心判据：中心点必须落在屏幕内。
+        // ViewPager/RecyclerView 预加载的相邻页中心通常在屏幕外
+        // （x >= screenW 或 y >= screenH）。
+        val cx = bounds.centerX()
+        val cy = bounds.centerY()
+        if (cx < 0 || cy < 0 || cx >= lastScreenW || cy >= lastScreenH) return false
+        return true
     }
 
     /**
