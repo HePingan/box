@@ -573,6 +573,38 @@ class QuizEngine {
         continue;
       }
 
+      // ⚠️ 2026-12-01 真机 12:20：用户截图「选项没有这个答案」。
+      //
+      // 卷面「申请人办理机动车登记…应（ ）办理登记手续」
+      //   A 1个月内 / B 隔天 / C 当场 / D 1周内
+      // 悬浮窗给出「答案：三日」—— 它是**上一道题**（临时号牌几日作废）的答案，
+      // 不在本题任何选项里。
+      //
+      // 上面那条守卫只覆盖 `probeJudgement`（判断题）。**单选题没有任何越界检查**，
+      // 于是任何「题干勉强相似、答案却是另一种表述」的命中都能直接上屏。
+      //
+      // 单选题的答案空间同样由卷面选项封闭：一个在 A/B/C/D 里都找不到的答案，
+      // 用户无法作答，端出去等于给错答案。这里补上同构守卫。
+      //
+      // 与判断题的区别：单选题选项可能被 OCR 截断/噪声化，所以不能一票否决，
+      // 而是要求「答案能在卷面选项里找到，或能在题库自己的选项里找到（题库选项
+      // 顺序可能与卷面不同，交给对齐器映射）」。两者都找不到才丢弃。
+      if (!probeJudgement &&
+          probeOptNorm.length >= 2 &&
+          !_answerUsableForSingleChoice(item, effectiveOptions)) {
+        QuizDiag.log(
+          QuizDiagStage.match,
+          '丢弃：答案不在卷面选项内（单选题越界）',
+          fields: {
+            'qid': item.id,
+            'ans': item.correctAnswer,
+            'q': qScore,
+            'opts': probeOptNorm.length,
+          },
+        );
+        continue;
+      }
+
       // 常规题干门槛 60；选项高度一致时允许题干最低 35 分入围，交给后续决胜。
       //
       // ⚠️ 2026-11-30 事故修正：**判断题不适用「选项救援」**。
@@ -1517,6 +1549,21 @@ class QuizEngine {
   @visibleForTesting
   bool debugIsJudgementAnswer(String answer) => _isJudgementAnswer(answer);
 
+  /// 单测接缝：单选题答案是否落在卷面选项内（可作答）。
+  ///
+  /// 2026-12-01 真机 12:20「选项没有这个答案」的护栏判据。
+  @visibleForTesting
+  bool debugAnswerFitsProbeOptions(String answer, List<String> probeOptions) {
+    final item = QuizBankItem(
+      id: 'probe',
+      question: '',
+      type: QuizQuestionType.singleChoice,
+      options: probeOptions,
+      correctAnswer: answer,
+    );
+    return _answerUsableForSingleChoice(item, probeOptions);
+  }
+
   /// 单测接缝：生成「答案互斥拒绝」文案，验证判断题/看图题措辞不同。
   ///
   /// 真机 19:01：判断题也被说成「题库未存题图，请对照题图作答」，而判断题
@@ -1586,6 +1633,65 @@ class QuizEngine {
   ///   卷面判断题「…应在距离对向来车150米内将远光灯改为近光灯。」A正确 B错误
   ///   命中问答题「…距离对向来车多远将远光灯改用近光灯？」答案「150米以外」
   ///   → 悬浮窗显示「候选1：150米以外」，用户无从下手。
+
+  /// 单选题的答案是否**能被用户作答**（要么在卷面选项里，要么能经对齐器映射过去）。
+  ///
+  /// ⚠️ 2026-12-01 真机 12:20（用户原话「选项没有这个答案」）：
+  ///
+  ///   卷面：申请人办理机动车登记…应（ ）办理登记手续
+  ///         A 1个月内 / B 隔天 / C 当场 / D 1周内
+  ///   悬浮窗：答案：三日            ← 上一道题（临时号牌几日作废）的答案
+  ///
+  /// 单选题此前**完全没有越界守卫**（只有判断题有 `_answerFitsProbeOptions`），
+  /// 于是任何「题干勉强相似、答案却是另一种表述」的命中都能直接上屏。
+  ///
+  /// 判据比判断题宽一档，因为单选题选项常被 OCR 截断或带噪声：
+  ///   · 答案（归一化后）直接命中卷面某个选项 → 可用；
+  ///   · 答案是字母 A/B/C/D → 交给对齐器，能定位到卷面选项即可用；
+  ///   · 答案在**题库自己的选项**里 → 可用（题库选项顺序可能与卷面不同，
+  ///     由 `QuizAnswerAligner` 按内容映射；这里只做「这是不是一个选项值」的筛）。
+  /// 都不满足 ⇒ 用户无论如何都选不出来，必须丢弃。
+  static bool _answerUsableForSingleChoice(
+    QuizBankItem item,
+    List<String> probeOptions,
+  ) {
+    final rawAnswer = item.correctAnswer.trim();
+    if (rawAnswer.isEmpty) return false;
+    final answer = QuizBankTextNormalizer.normalizeOption(rawAnswer);
+    final probeNorm = probeOptions
+        .map(QuizBankTextNormalizer.normalizeOption)
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (probeNorm.isEmpty) return true; // 无卷面证据，交由后续闸门
+    if (probeNorm.contains(answer)) return true;
+
+    // 字母答案：能否映射到卷面选项
+    if (RegExp(r'^[A-Da-d]$').hasMatch(rawAnswer)) {
+      final alignment = QuizAnswerAligner.align(
+        bankAnswer: rawAnswer,
+        bankOptions: item.options,
+        probeOptions: probeOptions,
+      );
+      if (alignment.probeOption.trim().isNotEmpty) return true;
+      // ⚠️ 2026-12-01：题库里存在「答案是字母、但题库没存选项」的条目
+      // （服务端 3616 条实测 3 条：ans=C/D 而 options 只有 2~3 项或与字母错位）。
+      // 这种条目本来就无法校验 —— 它没有可越界的依据，不该被这条守卫判死。
+      // 交给后续字母→选项对齐与展示层兜（真正错答的案例是「答案是一个
+      // 卷面选项里不存在的文字」，不是字母）。
+      if (item.options.length < rawAnswer.codeUnitAt(0) - 64) return true;
+      return false;
+    }
+
+    // 答案至少要是「题库自己列出的某个选项值」，否则它是问答题式描述而非选项答案
+    final bankNorm = item.options
+        .map(QuizBankTextNormalizer.normalizeOption)
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (bankNorm.contains(answer)) return true;
+
+    return false;
+  }
+
   static bool _answerFitsProbeOptions(
     QuizBankItem item,
     List<String> probeOptions,
