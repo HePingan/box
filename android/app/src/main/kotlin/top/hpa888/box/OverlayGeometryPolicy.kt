@@ -133,30 +133,39 @@ object OverlayGeometryPolicy {
      */
     fun shouldDropSavedSizeForCompact(schema: Int): Boolean = schema < COMPACT_SIZE_SCHEMA
 
-    /** 考试窗标题栏「完整平铺」所需宽度（dp）。
+    /** 标题栏「全部平铺」所需宽度（dp）。
      *
-     * = 相似度胶囊 56 + ⋯26 + AI40 + 框选30 + 眼睛26 + 题库26 = 204，
-     * 再留内边距/边框余量 16dp（[TITLE_BAR_SIDE_PADDING_DP] 12 + 4dp 边框防漏）。
-     * 故 204 + 16 = 220。
+     * 2026-12-01 重算（原 220dp **偏小 13dp**，导致窄窗判定过于乐观、末尾按钮被裁）：
      *
-     * 2026-09-17 ②-B：此处的 16dp 余量 = 标题栏左右内边距（layout 真值
-     * [TITLE_BAR_SIDE_PADDING_DP] = 12）+ 4dp 边框/抗锯齿余量。拆开后两处
-     * 口径可互相追溯，避免再出现「padding 余量与 layout 实际值脱节」。
+     * ```
+     * 左侧固定区（不是按钮，但同样占标题栏宽度）：
+     *   相似度胶囊 tv_similarity_badge   maxWidth 44
+     *   拖动死区 title_drag_handle            20
+     *                                       ── 64
+     * 右侧按钮区（各自含 marginEnd）：
+     *   ⋯     btn_more              26+5 = 31
+     *   AI    btn_ai_vision         30+4 = 34   （9+12+9 padding + 文字）
+     *   框选  btn_region_entry      30+4 = 34
+     *   眼睛  btn_hide_overlay      26+3 = 29
+     *   录入  btn_quiz_entry        26+3 = 29
+     *                                       ── 157
+     * 尾部 Space（右安全边距）                 12
+     *                                       ── 233
+     * ```
+     *
+     * ⚠️ 口径必须是「整条标题栏」，不能只算按钮区 —— 左侧胶囊和拖动死区
+     * 是常驻的，它们吃掉的空间同样会让右侧按钮被裁。
+     * 原注释里的「题库 26dp」在布局中已不存在（该按钮以 1dp GONE 占位兼容）。
      */
-    const val TITLE_BAR_REQUIRED_DP = 220
+    const val TITLE_BAR_REQUIRED_DP = 233
 
-    /**
-     * 收拢后必须**常驻**的高频三键（⋯26 + AI40 + 眼睛26）所需宽度（dp）。
+    /** 收拢后必须**常驻**的高频三键（⋯ + AI + 眼睛）所需宽度（dp）。
      *
-     * 2026-09-17 P2：原值 92dp 以 `val highFreqDp = 92` 硬编码在
-     * [QuizAccessibilityService] 里（「拍脑袋估算值」，未走 policy）。收进
-     * 本文件作单一事实源，便于真机校准时只改一处。
-     *
-     * ⚠️ 这是**估算值**，基于按钮在 360dp 宽设计稿上的实测宽度之和；
-     * 红米 K80（density 4.0）等真机尚未校准。若收拢后仍被裁，优先调大这里，
-     * 而不是在 service 里另写一个数。
+     * 2026-12-01 重算：原 92dp 是「拍脑袋估算值」，实测三键（含 marginEnd）为
+     * ⋯31 + AI34 + 眼睛29 = **94dp**，差 2dp 会让收拢态也贴边裁切。
+     * 口径同 [TITLE_BAR_REQUIRED_DP]：一律含 marginEnd，一律取 layout 真值。
      */
-    const val TITLE_BAR_HIGH_FREQ_DP = 92
+    const val TITLE_BAR_HIGH_FREQ_DP = 94
 
     /**
      * 考试窗标题栏**左右内边距合计**（dp）。

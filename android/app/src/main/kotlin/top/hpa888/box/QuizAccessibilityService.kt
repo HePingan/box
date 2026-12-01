@@ -1374,6 +1374,17 @@ class QuizAccessibilityService : AccessibilityService() {
             view.findViewById<View>(R.id.resize_handle)?.setOnTouchListener { _, event ->
                 resizeHandleTouch(view, event)
             }
+            // ⚠️ 2026-12-01 用户反馈「悬浮窗上面一排功能按钮」：按钮视觉尺寸
+            // 只有 26~30dp，远低于 Material 推荐的 48dp 触控下限 —— 手指点不准，
+            // 尤其是行车途中。但标题栏只高 36dp、窗口又收到 62% 屏宽，
+            // **物理上没有空间**把按钮做大。
+            //
+            // 解法：视觉尺寸不动，用 TouchDelegate 把每个按钮的**可点击区域**
+            // 扩到标题栏全高（36dp）并向左右各扩 4dp。这样：
+            //   · 观感完全不变（不会更挤、也不会把窗撑宽）；
+            //   · 手指实际能中招的范围从 26×26 变成 ~34×36（+81% 面积）。
+            // 高度上限就是标题栏高度 —— TouchDelegate 超出父容器无效。
+            applyTitleBarTouchDelegates(view)
             // hidden_dot 的触摸监听必须在 overlayParams 已就绪后绑定，见 addView 成功分支。
 
             val (w, h) = loadOverlaySize()
@@ -2271,6 +2282,136 @@ class QuizAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * 把标题栏每个按钮的**可点击区域**扩到标题栏全高 + 左右各 4dp。
+     *
+     * ⚠️ 2026-12-01 用户反馈「悬浮窗上面的一排功能按钮看一下有啥问题」。
+     *
+     * 现状（`quiz_overlay.xml` 实测）：⋯ 26dp、AI 30dp、框选 30dp、眼睛 26dp、
+     * 录入 26dp —— 全部远低于 Material Design 的 48dp 最小触控目标。
+     * 手指点偏一点就「没反应」，用户会以为按钮坏了。
+     *
+     * 但标题栏只有 36dp 高、窗口又收窄到 62% 屏宽，**没有物理空间**把视觉尺寸
+     * 做大（做大会把窗撑宽、更挡题 —— 与用户上一条反馈直接冲突）。
+     *
+     * 所以用 TouchDelegate：**观感不变，只管点击热区**。
+     * `TouchDelegate` 的 rect 必须落在父容器范围内才生效，因此：
+     *   · 垂直：撑满 `title_bar` 全高（36dp），按钮 26dp → 热区 36dp；
+     *   · 水平：左右各扩 4dp（不超过相邻按钮的一半，避免互相抢手势）。
+     * 面积增益：26×26 → 34×36 ≈ +81%。
+     *
+     * 注意：`TouchDelegate` 只对**直接子 View** 生效，且 `answers` 里
+     * 每个按钮必须**独立**设一个 delegate（`View.setTouchDelegate` 单值）。
+     * `btn_ai_vision` 是 LinearLayout 容器，同样适用。
+     */
+    private fun applyTitleBarTouchDelegates(root: View) {
+        val d = resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+        val expandPx = (4 * d).toInt()
+        val row = root.findViewById<View>(R.id.title_actions_row) ?: return
+        val ids = listOf(
+            R.id.btn_more,
+            R.id.btn_ai_vision,
+            R.id.btn_region_entry,
+            R.id.btn_hide_overlay,
+            R.id.btn_quiz_entry,
+        )
+        // 需要布局完成后才有真实坐标。applyTitleBarAdaptive 会改 visibility，
+        // 因此不在这里缓存坐标，而是在 post 里现场量。
+        row.post {
+            val btns = ids.mapNotNull { row.findViewById<View>(it) }
+                .filter { it.visibility == View.VISIBLE && it.width > 0 }
+            if (btns.isEmpty()) return@post
+            // ⚠️ `View.setTouchDelegate` 是**单值**：父容器只能挂一个 delegate。
+            // 逐个设会互相覆盖，最后只有一个按钮热区变大。
+            // 正确做法：用一个 delegate 覆盖「所有按钮的并集区域」，
+            // 命中后再把事件分派给最近的按钮。
+            val parentRect = android.graphics.Rect(0, 0, row.width, row.height)
+            val union = android.graphics.Rect()
+            var first = true
+            for (b in btns) {
+                val r = android.graphics.Rect()
+                b.getHitRect(r)
+                r.top = parentRect.top
+                r.bottom = parentRect.bottom
+                r.left = (r.left - expandPx).coerceAtLeast(parentRect.left)
+                r.right = (r.right + expandPx).coerceAtMost(parentRect.right)
+                if (first) { union.set(r); first = false } else { union.union(r) }
+            }
+            row.touchDelegate = MultiTargetTouchDelegate(union, btns)
+        }
+    }
+
+    /**
+     * 一个 delegate 服务多个按钮：先判是否落在扩大的并集内，
+     * 再转给**中心离触点最近**的那个按钮。
+     *
+     * 为什么需要它：`View.setTouchDelegate` 只能设一个，而标题栏有 5 个按钮。
+     * 逐个 set 会互相覆盖（最后一个赢），结果是「只有一个按钮变好点」。
+     */
+    private class MultiTargetTouchDelegate(
+        private val bounds: android.graphics.Rect,
+        private val targets: List<View>,
+    ) : android.view.TouchDelegate(
+        android.graphics.Rect(bounds.left, bounds.top, bounds.right, bounds.bottom),
+        targets.firstOrNull() ?: throw IllegalArgumentException("empty targets"),
+    ) {
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (targets.isEmpty()) return false
+            if (!bounds.contains(event.x.toInt(), event.y.toInt())) return false
+            // 选中心最近的按钮
+            var best: View? = null
+            var bestDist = Long.MAX_VALUE
+            for (t in targets) {
+                if (t.visibility != View.VISIBLE) continue
+                val cx = t.left + t.width / 2
+                val cy = t.top + t.height / 2
+                val dx = (event.x - cx).toLong()
+                val dy = (event.y - cy).toLong()
+                val dist = dx * dx + dy * dy
+                if (dist < bestDist) { bestDist = dist; best = t }
+            }
+            val target = best ?: return false
+            // 把坐标平移到目标视图坐标系
+            val offsetX = target.left.toFloat()
+            val offsetY = target.top.toFloat()
+            event.offsetLocation(-offsetX, -offsetY)
+            val handled = target.dispatchTouchEvent(event)
+            event.offsetLocation(offsetX, offsetY)
+            return handled
+        }
+    }
+
+    /**
+     * 标题栏此刻**真实可布局**的宽度（px）。
+     *
+     * ⚠️ 2026-12-01：这轮「功能按钮显示不全」的核心。
+     *
+     * 判定窗体放不放得下按钮，只能用**窗体自己的宽度**，绝不能用屏宽：
+     *   · 默认宽已降到 62% 屏宽；
+     *   · 用户还能用右下手柄把窗拉到任意大小（最小 240dp）。
+     * 用屏宽算 ⇒ `fullFits` 恒为 true ⇒ 收拢逻辑永不触发 ⇒ 末尾按钮被
+     * `HorizontalScrollView` 裁掉，用户看起来就是「按钮少了 / 点不到」。
+     *
+     * 取值优先级（按可靠性）：
+     *   1. `title_bar.width` —— 已布局，最准；
+     *   2. `overlayParams.width` —— 窗口参数（WRAP_CONTENT 时为 -2，需跳过）；
+     *   3. `decideOverlayGeometry()` 的决策值 —— 尚未布局时的预期值；
+     *   4. 屏宽（最后兜底，等同旧行为）。
+     */
+    private fun titleBarUsableWidthPx(view: View): Int {
+        val d = resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+        val padPx = (OverlayGeometryPolicy.TITLE_BAR_SIDE_PADDING_DP * d).toInt()
+        val barW = view.findViewById<View>(R.id.title_bar)?.width ?: 0
+        val winW = when {
+            barW > 0 -> barW
+            overlayParams?.width != null && overlayParams!!.width > 0 -> overlayParams!!.width
+            else -> decideOverlayGeometry(collapsed = overlayCollapsed).width
+                .takeIf { it > 0 } ?: 0
+        }
+        val usable = if (winW > 0) winW - padPx else 0
+        return usable.coerceAtLeast(0)
+    }
+
+    /**
      * 方案 B：按**实测宽度**决定是否把低频按钮收进 ⋯ 菜单。
      *
      * 判定经 [OverlayGeometryPolicy.titleBarFits]（dp 口径，单一事实源）。
@@ -2298,7 +2439,19 @@ class QuizAccessibilityService : AccessibilityService() {
         // ⚠️ 仍为估算值，真机（如红米 K80 density 4.0）校准时只改 policy，不动此处。
         val highFreqDp = OverlayGeometryPolicy.TITLE_BAR_HIGH_FREQ_DP
         // 标题栏左右内边距合计（dp）：收进 policy，与高频三键同口径。
-        val availPx = (dm.widthPixels - OverlayGeometryPolicy.TITLE_BAR_SIDE_PADDING_DP * d).toInt()
+        val padPx = (OverlayGeometryPolicy.TITLE_BAR_SIDE_PADDING_DP * d).toInt()
+
+        // ⚠️ 2026-12-01 真机修「悬浮窗上的功能按钮」：原来这里算的是
+        //     availPx = dm.widthPixels - pad
+        // 即**整屏宽度**。窗口宽 94% 屏宽时它近似成立（差 6%），但：
+        //   · 2026-12-01 默认宽降到 62% 屏宽 → 窗内可用只有 0.62×屏宽；
+        //   · 用户还可用手柄把窗拉到任意大小（最小 240dp）。
+        // 于是 fullFits 恒为 true（348dp ≥ 220dp），收拢逻辑**永不触发**，
+        // 而真实标题栏只有 ~211dp —— 末尾按钮被 HorizontalScrollView 裁掉，
+        // 用户看到的就是「按钮显示不全 / 点不到」。
+        //
+        // 正确口径：用**窗体真实宽度**（见 titleBarUsableWidthPx）。
+        val availPx = titleBarUsableWidthPx(view)
 
         // 先假定全部平铺，用它判断放不放得下。
         val fullFits = OverlayGeometryPolicy.titleBarFits(availPx, d)
@@ -2326,7 +2479,9 @@ class QuizAccessibilityService : AccessibilityService() {
             ai?.visibility = View.GONE
             eye?.visibility = View.GONE
             more?.visibility = show(R.id.btn_more)
-            logDebug("titlebar.collapse all→more avail=${availPx}px (extremely narrow)")
+            logDebug(
+                "titlebar.collapse all→more avail=${availPx}px(${availPx / d}dp) (extremely narrow)",
+            )
         } else {
             // 放得下：全部平铺，零学习成本。
             region?.visibility = View.VISIBLE
