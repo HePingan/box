@@ -896,12 +896,26 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
               title: '捕获与考试模式',
               icon: Icons.tune_rounded,
               children: [
+                // ⚠️ 2026-12-01 用户反馈「还是答题插件页面这里可以如何精简优化，
+                // UI和功能方面」。
+                //
+                // 原「捕获与考试模式」6 项里 4 项是**技术参数**，而且其中 3 项
+                // 调错就直接坏掉搜题：
+                //   · 过滤无关文本 —— 关掉后「上一题/下一题/设置」等界面噪声
+                //     会被当成题干送进检索；Kotlin 侧 `!filterNoise` 直接跳过
+                //     关键词闸门（QuizAccessibilityService:5315）
+                //   · 最大捕获行数 —— take(n) 截断题干，调小必然丢题干尾部
+                //   · 调试捕获文本 —— 开了会把原始文本塞进悬浮窗，正常答题时
+                //     看着像出 bug
+                //   · 包名白名单 —— 普通用户不知道自己的驾考 App 包名叫什么
+                //
+                // 精简口径：**普通用户只留「要什么效果」，技术参数进高级折叠**。
+                // 不是删掉 —— 出问题时仍要能调（用户本人是技术型管理员，
+                // 曾经就在真机上调过这些）。
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: const Text('离开 App 自动考试模式'),
-                  subtitle: const Text(
-                    '切到其他 App 时自动缩小为「仅答案+相似度」；回到 box 恢复。改完点保存立即生效。',
-                  ),
+                  title: const Text('离开 App 自动进考试模式'),
+                  subtitle: const Text('切到驾考 App 时自动缩小为「仅答案」，回到 box 恢复'),
                   value: _cfg.autoExamOnLeaveApp,
                   onChanged: (v) async {
                     setState(() => _cfg = _cfg.copyWith(autoExamOnLeaveApp: v));
@@ -920,78 +934,112 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
                   },
                 ),
                 if (_cfg.autoExamOnLeaveApp) ...[
-                  TextFormField(
-                    initialValue: _cfg.autoExamPackages,
-                    decoration: const InputDecoration(
-                      labelText: '自动考试模式包名白名单（可选）',
-                      hintText: '空=全部第三方；多包用逗号或换行，如 com.xxx.driver',
-                      border: OutlineInputBorder(),
-                      isDense: true,
-                    ),
-                    maxLines: 2,
-                    onChanged: (v) => setState(
-                      () => _cfg = _cfg.copyWith(autoExamPackages: v),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  const Text('考试模式悬浮窗大小'),
-                  const SizedBox(height: 6),
-                  SegmentedButton<String>(
-                    segments: const [
-                      ButtonSegment(value: 'small', label: Text('小')),
-                      ButtonSegment(value: 'standard', label: Text('标准')),
-                      ButtonSegment(value: 'large', label: Text('大')),
-                    ],
-                    selected: {_cfg.examOverlaySize},
-                    onSelectionChanged: (value) async {
-                      final size = value.first;
-                      setState(
-                        () => _cfg = _cfg.copyWith(examOverlaySize: size),
-                      );
-                      // 立即落盘并通知原生：当前考试窗立刻换尺寸。
-                      await QuizPluginEntry.saveConfig(_cfg);
-                    },
-                  ),
                   Padding(
-                    padding: EdgeInsets.only(top: 4),
-                    child: Text(
-                      '标准：兼顾不挡题与答案可读性；考试窗仍只显示答案与相似度。',
-                      style: TextStyle(fontSize: 12, color: AppTokens.textSecondary),
+                    padding: const EdgeInsets.only(bottom: AppTokens.spaceXs),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '考试窗大小',
+                            style: Theme.of(context).textTheme.bodyMedium,
+                          ),
+                        ),
+                        SegmentedButton<String>(
+                          style: const ButtonStyle(
+                            visualDensity: VisualDensity.compact,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          segments: const [
+                            ButtonSegment(value: 'small', label: Text('小')),
+                            ButtonSegment(value: 'standard', label: Text('标准')),
+                            ButtonSegment(value: 'large', label: Text('大')),
+                          ],
+                          selected: {_cfg.examOverlaySize},
+                          onSelectionChanged: (value) async {
+                            final size = value.first;
+                            setState(
+                              () => _cfg = _cfg.copyWith(examOverlaySize: size),
+                            );
+                            // 立即落盘并通知原生：当前考试窗立刻换尺寸。
+                            await QuizPluginEntry.saveConfig(_cfg);
+                          },
+                        ),
+                      ],
                     ),
                   ),
+                  // 原来这里是一段 40 多字的说明 + 一个两行输入框，把区块撑得很高。
+                  // 白名单是「知道包名的人才会用」的功能，收进下面的高级区。
                 ],
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('调试捕获文本'),
-                  subtitle: const Text(
-                    '开启后会把无障碍捕获到的屏幕文本先显示到通知/悬浮窗，用来判断是捕获问题还是题库匹配问题',
-                  ),
-                  value: _cfg.debugCapture,
-                  onChanged: (v) =>
-                      setState(() => _cfg = _cfg.copyWith(debugCapture: v)),
-                ),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('过滤无关文本'),
-                  subtitle: const Text('过滤设置、广告、上一题/下一题等界面噪声；调试时可临时关闭'),
-                  value: _cfg.filterNoise,
-                  onChanged: (v) =>
-                      setState(() => _cfg = _cfg.copyWith(filterNoise: v)),
-                ),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('最大捕获行数'),
-                  subtitle: Slider(
-                    min: 1,
-                    max: 20,
-                    divisions: 19,
-                    label: '${_cfg.maxCaptureLines} 行',
-                    value: _cfg.maxCaptureLines.clamp(1, 20).toDouble(),
-                    onChanged: (v) => setState(
-                      () => _cfg = _cfg.copyWith(maxCaptureLines: v.round()),
+                // 技术参数统一折叠：默认看不到，出问题时才展开。
+                _section(
+                  context,
+                  title: '高级（一般不用改）',
+                  icon: Icons.build_outlined,
+                  children: [
+                    TextFormField(
+                      initialValue: _cfg.autoExamPackages,
+                      decoration: const InputDecoration(
+                        labelText: '考试模式包名白名单',
+                        hintText: '留空=所有第三方 App 都算；多个包名用逗号分隔',
+                        helperText: '只在「自动考试模式」误判时填。'
+                            '填了以后只有这些 App 会触发自动考试模式',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      maxLines: 2,
+                      onChanged: (v) => setState(
+                        () => _cfg = _cfg.copyWith(autoExamPackages: v),
+                      ),
                     ),
-                  ),
-                  trailing: Text('${_cfg.maxCaptureLines.clamp(1, 20)} 行'),
+                    const SizedBox(height: AppTokens.spaceSm),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('过滤无关文本'),
+                      subtitle: const Text(
+                        '把「上一题/下一题/设置」这类界面文字剔掉。'
+                        '关闭后可能把噪声当题目——除非在排查问题，别关',
+                      ),
+                      value: _cfg.filterNoise,
+                      onChanged: (v) =>
+                          setState(() => _cfg = _cfg.copyWith(filterNoise: v)),
+                    ),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      title: const Text('最大捕获行数'),
+                      subtitle: Text(
+                        '当前 ${_cfg.maxCaptureLines.clamp(1, 20)} 行：'
+                        '无障碍一次最多读几行。调小可能截断长题干',
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: AppTokens.textSecondary,
+                            ),
+                      ),
+                      trailing: SizedBox(
+                        width: 120,
+                        child: Slider(
+                          min: 1,
+                          max: 20,
+                          divisions: 19,
+                          label: '${_cfg.maxCaptureLines} 行',
+                          value: _cfg.maxCaptureLines.clamp(1, 20).toDouble(),
+                          onChanged: (v) => setState(
+                            () => _cfg = _cfg.copyWith(maxCaptureLines: v.round()),
+                          ),
+                        ),
+                      ),
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('调试：在悬浮窗显示捕获原文'),
+                      subtitle: const Text(
+                        '排查"读到了什么"时用。正常答题请关掉——'
+                        '开着会让悬浮窗显示原始文本，看着像出错',
+                      ),
+                      value: _cfg.debugCapture,
+                      onChanged: (v) =>
+                          setState(() => _cfg = _cfg.copyWith(debugCapture: v)),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -1103,33 +1151,18 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
                   ],
                 ),
                 const SizedBox(height: AppTokens.spaceSm),
-                _OverlayDimensionSlider(
-                  icon: Icons.width_normal_rounded,
-                  label: '宽度',
-                  value: _cfg.overlayWidth.clamp(240, 480),
-                  min: 240,
-                  max: 480,
-                  onChanged: (v) {
-                    setState(() => _cfg = _cfg.copyWith(overlayWidth: v));
-                    QuizPluginEntry.setOverlaySize(v, _cfg.overlayHeight);
-                  },
-                ),
-                _OverlayDimensionSlider(
-                  icon: Icons.height_rounded,
-                  label: '高度',
-                  value: _cfg.overlayHeight.clamp(180, 520),
-                  min: 180,
-                  max: 520,
-                  onChanged: (v) {
-                    setState(() => _cfg = _cfg.copyWith(overlayHeight: v));
-                    QuizPluginEntry.setOverlaySize(_cfg.overlayWidth, v);
-                  },
-                ),
+                // ⚠️ 2026-12-01 精简：原来这里是「宽 240~480 滑块 + 高 180~520 滑块
+                // + 3 个预设 + 恢复推荐」共 6 个控件做同一件事。
+                //
+                // 而用户**根本不需要在这里调尺寸** —— 悬浮窗右下角就有拖拽手柄，
+                // 边看边拉比看着数字调准得多（上一条反馈刚加的）。
+                // 留 3 个预设 + 恢复，覆盖"想快速换个大小"的场景；
+                // 精确到像素的滑块收进高级，只在预设都不合适时才用。
                 Wrap(
                   spacing: 8,
                   runSpacing: 4,
                   children: [
-                    _overlayPresetButton('紧凑卡片', 280, 230),
+                    _overlayPresetButton('紧凑', 280, 230),
                     _overlayPresetButton('标准', 320, 300),
                     _overlayPresetButton('大窗', 400, 380),
                     OutlinedButton.icon(
@@ -1145,84 +1178,77 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
                         }
                       },
                       icon: const Icon(Icons.restart_alt, size: 16),
-                      label: const Text('恢复推荐尺寸'),
+                      label: const Text('恢复推荐'),
                     ),
                   ],
                 ),
-                const SizedBox(height: AppTokens.spaceSm),
+                const SizedBox(height: AppTokens.spaceXs),
                 Text(
-                  '标题栏可拖动；右下角手柄可微调长宽。眼睛按钮可把整个悬浮窗隐藏为可拖动的半透明小圆点，点圆点立即恢复。宽高、位置和透明度会记住。',
+                  '也可以在悬浮窗上直接拖：按住标题栏移动位置，'
+                  '右下手柄拉大拉小。尺寸会记住。',
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: AppTokens.textSecondary,
                   ),
+                ),
+                const SizedBox(height: AppTokens.spaceSm),
+                _section(
+                  context,
+                  title: '精确尺寸（一般不用改）',
+                  icon: Icons.straighten_rounded,
+                  children: [
+                    _OverlayDimensionSlider(
+                      icon: Icons.width_normal_rounded,
+                      label: '宽度',
+                      value: _cfg.overlayWidth.clamp(240, 480),
+                      min: 240,
+                      max: 480,
+                      onChanged: (v) {
+                        setState(() => _cfg = _cfg.copyWith(overlayWidth: v));
+                        QuizPluginEntry.setOverlaySize(v, _cfg.overlayHeight);
+                      },
+                    ),
+                    _OverlayDimensionSlider(
+                      icon: Icons.height_rounded,
+                      label: '高度',
+                      value: _cfg.overlayHeight.clamp(180, 520),
+                      min: 180,
+                      max: 520,
+                      onChanged: (v) {
+                        setState(() => _cfg = _cfg.copyWith(overlayHeight: v));
+                        QuizPluginEntry.setOverlaySize(_cfg.overlayWidth, v);
+                      },
+                    ),
+                    Text(
+                      '提示：这两个数值会被「在悬浮窗上拖拽」覆盖 —— '
+                      '拖过一次之后以拖出来的为准。',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: AppTokens.textSecondary,
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
             const SizedBox(height: AppTokens.spaceMd),
 
             // 底部固定：操作按钮
-            Row(
+            //
+            // ⚠️ 2026-12-01 精简：原来三个**等宽**按钮 框选识别 / 框选题图 / 保存，
+            // 两个"框选"占掉 2/3 宽度，而它们是一次性设置（装好 App 配一次），
+            // 「保存」才是每次进来都要点的。三等分让主操作看起来和次要操作一样重。
+            //
+            // 现在：保存占满一行（主操作，拇指最容易够到的高度），
+            // 两个框选降为下面一行的小按钮 —— 需要时找得到，平时不抢戏。
+            Column(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                Expanded(
+                SizedBox(
+                  width: double.infinity,
                   child: FilledButton(
                     onPressed: _saving
                         ? null
                         : () async {
                             setState(() => _saving = true);
-                            await QuizPluginEntry.saveConfig(_cfg);
-                            final opened =
-                                await QuizPluginEntry.openRegionSelector();
-                            if (context.mounted) {
-                              if (opened) {
-                                // 框选浮层已在目标界面上打开：收起设置，让用户直接拖框保存。
-                                Navigator.pop(context);
-                                widget.onResult(_cfg);
-                              } else {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(
-                                    content: Text('请先开启无障碍服务，再框选识别区域'),
-                                  ),
-                                );
-                              }
-                            }
-                            if (mounted) setState(() => _saving = false);
-                          },
-                    child: const Text('框选识别区域'),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: FilledButton.tonal(
-                    onPressed: _saving
-                        ? null
-                        : () async {
-                            setState(() => _saving = true);
-                            await QuizPluginEntry.saveConfig(_cfg);
-                            final opened =
-                                await QuizPluginEntry.openImageRegionSelector();
-                            if (context.mounted) {
-                              if (opened) {
-                                Navigator.pop(context);
-                                widget.onResult(_cfg);
-                              } else {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(
-                                    content: Text('请先开启无障碍服务，再框选题图区域'),
-                                  ),
-                                );
-                              }
-                            }
-                            if (mounted) setState(() => _saving = false);
-                          },
-                    child: const Text('框选题图区域'),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: FilledButton.tonal(
-                    onPressed: _saving
-                        ? null
-                        : () async {
                             await QuizPluginEntry.saveConfig(_cfg);
                             if (_cfg.displayMode == 'notification') {
                               await QuizPluginEntry.requestNotificationPermission();
@@ -1234,6 +1260,67 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
                           },
                     child: Text(_saving ? '保存中...' : '保存'),
                   ),
+                ),
+                const SizedBox(height: AppTokens.spaceXs),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _saving
+                            ? null
+                            : () async {
+                                setState(() => _saving = true);
+                                await QuizPluginEntry.saveConfig(_cfg);
+                                final opened =
+                                    await QuizPluginEntry.openRegionSelector();
+                                if (context.mounted) {
+                                  if (opened) {
+                                    // 框选浮层已在目标界面上打开：收起设置，让用户直接拖框保存。
+                                    Navigator.pop(context);
+                                    widget.onResult(_cfg);
+                                  } else {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text('请先开启无障碍服务，再框选识别区域'),
+                                      ),
+                                    );
+                                  }
+                                }
+                                if (mounted) setState(() => _saving = false);
+                              },
+                        icon: const Icon(Icons.crop_free_rounded, size: 16),
+                        label: const Text('框选题目区域'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _saving
+                            ? null
+                            : () async {
+                                setState(() => _saving = true);
+                                await QuizPluginEntry.saveConfig(_cfg);
+                                final opened =
+                                    await QuizPluginEntry.openImageRegionSelector();
+                                if (context.mounted) {
+                                  if (opened) {
+                                    Navigator.pop(context);
+                                    widget.onResult(_cfg);
+                                  } else {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text('请先开启无障碍服务，再框选题图区域'),
+                                      ),
+                                    );
+                                  }
+                                }
+                                if (mounted) setState(() => _saving = false);
+                              },
+                        icon: const Icon(Icons.image_search_rounded, size: 16),
+                        label: const Text('框选题图'),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -1252,10 +1339,11 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
 String _displayModeHint(String mode) {
   switch (mode) {
     case 'accessibility':
-      return '推荐：由无障碍服务创建系统级悬浮窗展示答案，可绕过驾考宝典等 App 的悬浮窗屏蔽/考试模式限制；无需单独的悬浮窗权限，只要开启无障碍服务即可。无障碍未开启时自动降级为通知栏。';
+      return '推荐。答案显示成系统级悬浮窗，能绕过驾考宝典的悬浮窗屏蔽；'
+          '只需开无障碍，不用悬浮窗权限。开不了时自动降级为通知栏。';
     case 'manual':
-      return '不主动弹出悬浮窗或通知，只保留应用内手动搜题。';
+      return '不自动弹出，只在 App 内手动搜题。';
     default:
-      return '用通知栏显示结果，稳定但需要下拉查看；适合无法开启无障碍服务时使用。';
+      return '用通知栏显示答案，稳定但要去下拉看。适合开不了无障碍时用。';
   }
 }
