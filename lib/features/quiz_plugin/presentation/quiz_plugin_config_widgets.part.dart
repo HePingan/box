@@ -214,6 +214,22 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
   late final TextEditingController _apiKeyController;
   late final TextEditingController _apiModelController;
 
+  /// 当前选中的预置服务商 id（[quizVisionPresets]）。
+  ///
+  /// ⚠️ 2026-12-01 用户要求「列几个常用的 api 接口，比如 deepseek，
+  /// 我只需要填入密钥，然后增加一个获取模型名称，我选择就能直接使用」。
+  /// 原来只有三个空输入框，用户得自己知道各家的兼容地址和模型名 ——
+  /// 对非技术用户等于不可用。
+  String _presetId = 'platform';
+
+  /// 「获取模型」的进行态与结果。
+  bool _modelsLoading = false;
+  String _modelsError = '';
+  List<String> _fetchedModels = const [];
+
+  /// 模型下拉的当前值（可能与 _cfg.apiModel 不同步：用户尚未保存）。
+  String? _selectedModel;
+
   @override
   void initState() {
     super.initState();
@@ -223,7 +239,101 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
     _apiUrlController = TextEditingController(text: _cfg.apiUrl);
     _apiModelController = TextEditingController(text: _cfg.apiModel);
     _apiKeyController = TextEditingController(text: _cfg.apiKey);
+    _presetId = _resolveInitialPreset();
+    _selectedModel =
+        _cfg.apiModel.trim().isEmpty ? null : _cfg.apiModel.trim();
     _loadRemoteDenial();
+  }
+
+  /// 按已保存的地址反查服务商；认不出就落「自定义」。
+  String _resolveInitialPreset() {
+    final url = _cfg.apiUrl.trim();
+    if (url.isEmpty) return 'platform';
+    final preset = quizVisionPresetByBaseUrl(url);
+    return preset?.id ?? 'custom';
+  }
+
+  /// 选择预置服务商：自动落地址、清空模型列表（不同家不通用）。
+  void _onPickPreset(String id) {
+    final preset = quizVisionPresetById(id);
+    setState(() {
+      _presetId = preset.id;
+      _modelsError = '';
+      _fetchedModels = const [];
+      _apiUrlController.text = preset.baseUrl;
+      _cfg = _cfg.copyWith(apiUrl: preset.baseUrl);
+      if (preset.id == 'platform') {
+        // 平台通道：地址/Key/模型全部留空，由服务端决定。
+        _apiKeyController.clear();
+        _apiModelController.clear();
+        _cfg = _cfg.copyWith(apiKey: '', apiModel: '');
+        _selectedModel = null;
+      } else {
+        _selectedModel = null;
+        _apiModelController.clear();
+        _cfg = _cfg.copyWith(apiModel: '');
+        // 该家自带兜底模型时，预填第一个**支持识图**的，省得用户空着没法用。
+        final fallback = preset.knownModels
+            .where((m) => m.supportsImage)
+            .map((m) => m.id)
+            .toList();
+        if (fallback.isNotEmpty) {
+          _selectedModel = fallback.first;
+          _apiModelController.text = fallback.first;
+          _cfg = _cfg.copyWith(apiModel: fallback.first);
+        }
+      }
+    });
+  }
+
+  /// 「获取模型」：调 `GET {base}/models`，把结果塞进下拉。
+  Future<void> _fetchModels() async {
+    final base = _apiUrlController.text.trim();
+    final key = _apiKeyController.text.trim();
+    setState(() {
+      _modelsLoading = true;
+      _modelsError = '';
+    });
+    final result = await QuizModelListClient().fetch(
+      baseUrl: base,
+      apiKey: key,
+    );
+    if (!mounted) return;
+    setState(() {
+      _modelsLoading = false;
+      if (result.isSuccess) {
+        _fetchedModels = result.models;
+        _modelsError = '';
+        // 已选的模型若不在列表里（换了服务商），清掉避免保存了不存在的模型。
+        if (_selectedModel != null && !result.models.contains(_selectedModel)) {
+          _selectedModel = null;
+          _apiModelController.clear();
+          _cfg = _cfg.copyWith(apiModel: '');
+        }
+      } else {
+        _modelsError = result.error;
+        _fetchedModels = const [];
+        // 拉不到就用该家的兜底模型（内置表里已知支持识图的那几个）。
+        final preset = quizVisionPresetById(_presetId);
+        if (preset.knownModels.isNotEmpty) {
+          _fetchedModels =
+              preset.knownModels.map((m) => m.id).toList(growable: false);
+        }
+      }
+    });
+  }
+
+  /// 模型是否可能不支持识图（用于选中后给一句提示）。
+  String _modelWarning(String modelId) {
+    if (modelId.isEmpty) return '';
+    if (looksLikeTextOnlyModel(modelId)) {
+      return '⚠️ 该模型是纯文本模型，答题助手要发截图，选它答不了题';
+    }
+    if (!looksLikeVisionModel(modelId)) {
+      // 启发式猜不准 —— 只给轻提示，不阻止。
+      return '提示：未能确认该模型支持识图；若识别失败请换带 VL / vision 的模型';
+    }
+    return '';
   }
 
   Future<void> _loadRemoteDenial() async {
@@ -575,50 +685,205 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
                     '自定义 API 通道（高级）',
                     style: Theme.of(context).textTheme.bodyMedium,
                   ),
-                  subtitle: const Text('留空走平台代理；自建通道时填写'),
+                  subtitle: Text(
+                    _presetId == 'platform'
+                        ? '当前：平台通道（不用填 Key）'
+                        : '当前：${quizVisionPresetById(_presetId).label}',
+                  ),
                   children: [
+                    // ① 先选服务商 —— 用户只需要这一步 + 填密钥。
+                    Text(
+                      '选择服务商',
+                      style: Theme.of(context).textTheme.labelMedium,
+                    ),
+                    const SizedBox(height: AppTokens.spaceXs),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (final p in quizVisionPresets)
+                          ChoiceChip(
+                            label: Text(p.label),
+                            selected: _presetId == p.id,
+                            onSelected: _cfg.allowExternalApi
+                                ? (_) => _onPickPreset(p.id)
+                                : null,
+                          ),
+                      ],
+                    ),
+                    if (quizVisionPresetById(_presetId).hint.isNotEmpty) ...[
+                      const SizedBox(height: AppTokens.spaceXs),
+                      Text(
+                        quizVisionPresetById(_presetId).hint,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: _presetId == 'deepseek'
+                                  ? AppTokens.warning
+                                  : AppTokens.textSecondary,
+                            ),
+                      ),
+                    ],
+                    const SizedBox(height: AppTokens.spaceMd),
+
+                    // ② API Key —— 绝大多数服务商只需要填这一项。
+                    if (_presetId != 'platform')
+                      TextField(
+                        enabled: _cfg.allowExternalApi,
+                        decoration: InputDecoration(
+                          labelText: 'API Key',
+                          hintText: quizVisionPresetById(_presetId).keyHint,
+                          helperText: '密钥只存在本机，不会上传',
+                          border: const OutlineInputBorder(),
+                          isDense: true,
+                          suffixIcon: quizVisionPresetById(_presetId).docsUrl.isNotEmpty
+                              ? IconButton(
+                                  icon: const Icon(Icons.open_in_new_rounded, size: 18),
+                                  tooltip: '去获取 Key',
+                                  onPressed: () {
+                                    final url = quizVisionPresetById(_presetId).docsUrl;
+                                    Clipboard.setData(ClipboardData(text: url));
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(content: Text('已复制获取 Key 的地址：$url')),
+                                    );
+                                  },
+                                )
+                              : null,
+                        ),
+                        obscureText: true,
+                        controller: _apiKeyController,
+                        onChanged: (v) => _cfg = _cfg.copyWith(apiKey: v),
+                      ),
+                    if (_presetId != 'platform')
+                      const SizedBox(height: AppTokens.spaceMd),
+
+                    // ③ 地址：预置服务商自动填好，仍可改（自建反代等场景）。
                     TextField(
                       enabled: _cfg.allowExternalApi,
                       decoration: const InputDecoration(
-                        labelText: 'API 地址（可选）',
+                        labelText: 'API 地址',
                         hintText: 'https://flr.hpa888.top/v1',
-                        helperText: 'OpenAI 兼容地址（不含 /chat/completions），留空走平台代理',
+                        helperText: 'OpenAI 兼容地址（不含 /chat/completions）；'
+                            '选上面的服务商会自动填好，一般不用改',
                         border: OutlineInputBorder(),
                         isDense: true,
                       ),
                       controller: _apiUrlController,
-                      onChanged: (v) => _cfg = _cfg.copyWith(apiUrl: v),
+                      onChanged: (v) {
+                        final matched = quizVisionPresetByBaseUrl(v);
+                        setState(() {
+                          _cfg = _cfg.copyWith(apiUrl: v);
+                          // 用户把地址改成了别家，就把选择器同步过去。
+                          _presetId = v.trim().isEmpty
+                              ? 'platform'
+                              : (matched?.id ?? 'custom');
+                        });
+                      },
                     ),
                     const SizedBox(height: AppTokens.spaceMd),
-                    TextField(
-                      enabled: _cfg.allowExternalApi,
-                      decoration: const InputDecoration(
-                        labelText: 'API Key（可选）',
-                        hintText: 'sk-...',
-                        helperText: '留空走平台代理（推荐）；填自己的 key 则直连、不经平台',
-                        border: OutlineInputBorder(),
-                        isDense: true,
+
+                    // ④ 模型：获取 → 下拉选择。也可手填。
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '模型',
+                            style: Theme.of(context).textTheme.labelMedium,
+                          ),
+                        ),
+                        if (_cfg.allowExternalApi && _presetId != 'platform')
+                          TextButton.icon(
+                            onPressed: _modelsLoading ? null : _fetchModels,
+                            icon: _modelsLoading
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(strokeWidth: 2),
+                                  )
+                                : const Icon(Icons.download_rounded, size: 18),
+                            label: Text(_modelsLoading ? '获取中…' : '获取模型'),
+                          ),
+                      ],
+                    ),
+                    if (_fetchedModels.isNotEmpty || _selectedModel != null)
+                      DropdownButtonFormField<String>(
+                        initialValue: _selectedModel,
+                        isExpanded: true,
+                        decoration: const InputDecoration(
+                          labelText: '选择模型',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                        items: [
+                          for (final m in _fetchedModels)
+                            DropdownMenuItem(
+                              value: m,
+                              child: Text(
+                                m,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: looksLikeVisionModel(m) || _presetId == 'platform'
+                                      ? null
+                                      : AppTokens.textSecondary,
+                                ),
+                              ),
+                            ),
+                          // 用户手填了列表外的模型名：也要能显示出来，否则下拉绑不上值。
+                          if (_selectedModel != null &&
+                              !_fetchedModels.contains(_selectedModel))
+                            DropdownMenuItem(
+                              value: _selectedModel,
+                              child: Text(
+                                '${_selectedModel!}（手填）',
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                        ],
+                        onChanged: _cfg.allowExternalApi
+                            ? (v) {
+                                setState(() {
+                                  _selectedModel = v;
+                                  _apiModelController.text = v ?? '';
+                                  _cfg = _cfg.copyWith(apiModel: v ?? '');
+                                });
+                              }
+                            : null,
                       ),
-                      obscureText: true,
-                      controller: _apiKeyController,
-                      onChanged: (v) => _cfg = _cfg.copyWith(apiKey: v),
-                    ),
-                    const SizedBox(height: AppTokens.spaceMd),
-                    // 模型名必须可填：直连档的模型由**用户自己的通道**决定。
-                    // 旧版本把它写死成 `deepseek`（NewAPI 时代），换到 flr 后
-                    // 直连用户每次都是「模型不存在」—— 2026-11-17 修。
+                    if (_modelsError.isNotEmpty) ...[
+                      const SizedBox(height: AppTokens.spaceXs),
+                      Text(
+                        _modelsError,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: AppTokens.warning,
+                            ),
+                      ),
+                    ],
+                    if (_modelWarning(_apiModelController.text).isNotEmpty) ...[
+                      const SizedBox(height: AppTokens.spaceXs),
+                      Text(
+                        _modelWarning(_apiModelController.text),
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: AppTokens.warning,
+                            ),
+                      ),
+                    ],
+                    const SizedBox(height: AppTokens.spaceXs),
+                    // 手填兜底：某些服务不提供 /models，或用户想填列表外的 id。
                     TextField(
                       enabled: _cfg.allowExternalApi,
                       decoration: const InputDecoration(
-                        labelText: '模型名（可选）',
+                        labelText: '或手动填写模型名',
                         hintText: 'qodercn/qfmodel',
-                        helperText: '留空用默认 qodercn/qfmodel（需该模型支持识图）；'
+                        helperText: '留空用默认 qodercn/qfmodel；'
                             '走平台代理时此项被服务端覆盖',
                         border: OutlineInputBorder(),
                         isDense: true,
                       ),
                       controller: _apiModelController,
-                      onChanged: (v) => _cfg = _cfg.copyWith(apiModel: v),
+                      onChanged: (v) {
+                        setState(() {
+                          _cfg = _cfg.copyWith(apiModel: v);
+                          _selectedModel = v.trim().isEmpty ? null : v.trim();
+                        });
+                      },
                     ),
                   ],
                 ),

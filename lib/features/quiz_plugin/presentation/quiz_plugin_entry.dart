@@ -25,6 +25,8 @@ import '../data/quiz_vision_server_config.dart';
 import '../domain/quiz_diag.dart';
 import '../domain/quiz_probe.dart';
 import '../domain/quiz_search_policy.dart';
+import '../domain/quiz_vision_presets.dart';
+import '../data/quiz_model_list_client.dart';
 import '../domain/quiz_vision_endpoint.dart';
 import '../domain/quiz_vision_usage.dart';
 import '../utils/ai_process_bridge.dart';
