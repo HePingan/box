@@ -169,13 +169,60 @@ class QuizVisionCredentialResolver {
     final userConfigured =
         config.apiUrl.trim().isNotEmpty || config.apiKey.trim().isNotEmpty;
     if (userConfigured) {
-      return resolveQuizVisionEndpoint(config, serverUrl: '');
+      // ⚠️ 2026-12-01 真机 18:13:54 修「No host specified in URI /chat/completions」：
+      //
+      // 这里原样返回 `resolveQuizVisionEndpoint(config, serverUrl: '')` ——
+      // 即**仍然用用户手填的地址**、serverUrl 传空。两个后果：
+      //
+      //   ① 手填 key 且端点指向别处（如 flr.hpa888.top）时，401 后「降级匿名」
+      //      拿到的还是同一个被拒的端点，等于没降级 —— 白烧一次重试窗口。
+      //   ② 用户只填了 apiKey 没填 apiUrl 时，`resolveQuizVisionEndpoint`
+      //      走 ① 分支（userKey 非空）→ baseUrl 落 defaultVisionApiUrl；
+      //      这一步本身没问题。但若走的是 unavailable 路径，baseUrl 为 ''，
+      //      调用方拼出 `/chat/completions`（无 host）→ 抛 Invalid argument。
+      //
+      // 现在语义收紧：**手填凭证的用户，若想降级到平台匿名档，必须真的切到
+      // 平台端点**（用户手填地址 ≠ 平台地址，不能混用）。
+      // 判据：手填的 baseUrl 本身是否指向平台代理路径。
+      final ownBase = config.apiUrl.trim().replaceAll(RegExp(r'/+$'), '');
+      final ownLooksLikePlatform =
+          ownBase.contains(QuizVisionEndpoint.proxyPathSegment);
+      if (!ownLooksLikePlatform) {
+        // 手填了**非平台**端点：尊重用户直连，不做平台降级。
+        // 但必须让失败原因可读 —— 原来这里返回的 endpoint 若 baseUrl 为空，
+        // 用户会看到「No host specified in URI」这种内部异常。
+        final ownKey = config.apiKey.trim();
+        if (ownKey.isEmpty && ownBase.isEmpty) {
+          return const QuizVisionEndpoint.unavailable(
+            '读屏凭证已失效，且本机没有可降级的平台匿名档；'
+            '请在「设置」里重新填写读屏密钥，或清空后使用平台默认通道',
+          );
+        }
+        _log(
+          '读屏降级：手填端点非平台地址（$ownBase），不做平台匿名降级',
+          warn: true,
+        );
+        return QuizVisionEndpoint.unavailable(
+          '读屏凭证被拒，且当前使用自填端点（$ownBase）无法自动降级；'
+          '请检查该密钥，或在「设置」中清空读屏地址以使用平台默认通道',
+        );
+      }
+      // 指向平台代理路径：可以正常走平台匿名档（Bearer 换设备令牌）。
+      // 注意：此时不 return，让流程落到下面「签/取设备令牌」那段。
+      // 且下面用的是 `platformConfig`（已清空 apiUrl/apiKey）——
+      // 否则 resolveQuizVisionEndpoint 会因 apiUrl 非空继续走 ownKey 分支。
+      _log('读屏降级：手填地址指向平台代理路径，走设备令牌档');
     }
     final serverUrl = await _loadServerUrl();
     final cached = await _readDeviceToken();
+    // ⚠️ 2026-12-01：降级到平台匿名档时，必须用**清空用户端点/key 的 config**，
+    // 否则 `resolveQuizVisionEndpoint` 会因 `config.apiUrl`/`apiKey` 非空
+    // 继续走 ① ownKey 分支 —— 降级拿到的还是用户那个被拒的端点，等于没降级。
+    // 这正是真机 18:13:54「降级匿名后仍拼出无 host 的 URL」的完整成因。
+    final platformConfig = config.copyWith(apiUrl: '', apiKey: '');
     if (cached.isNotEmpty) {
       return resolveQuizVisionEndpoint(
-        config,
+        platformConfig,
         serverUrl: serverUrl,
         deviceToken: cached,
       );
@@ -193,7 +240,7 @@ class QuizVisionCredentialResolver {
       _log('读屏匿名降级：设备令牌落盘失败（本次用内存令牌）：$e', warn: true);
     }
     return resolveQuizVisionEndpoint(
-      config,
+      platformConfig,
       serverUrl: serverUrl,
       deviceToken: token,
     );

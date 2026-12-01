@@ -1945,7 +1945,29 @@ class QuizEngine {
 
     // 端点与代理模式判定放在进度推送之前：进度文案要用到 viaProxy。
     final base = config.apiUrl.trim().replaceAll(RegExp(r'/+$'), '');
-    var uri = Uri.parse('$base/chat/completions');
+    // ⚠️ 2026-12-01 真机 18:13:54：
+    //   VISION#24028 ✖ 异常 0ms: Invalid argument(s): No host specified in URI /chat/completions
+    //   VISION#34677 ⚠ 代理 401（登录档）→ 尝试降级匿名设备令牌
+    //
+    // 根因：登录档 401 后降级取匿名档，`resolveAnonymous` 拿不到服务器地址时
+    // 返回 `baseUrl = ''` 的 endpoint（`QuizVisionEndpoint.unavailable` 的
+    // baseUrl 就是空串）。而循环里的降级分支**只判 `!fallback.isUnavailable`**
+    // 就直接拼 `$base/chat/completions` —— 空的 base 拼出来是 `/chat/completions`，
+    // 没有 host，Dart 的 HttpClient 直接抛 Invalid argument。
+    //
+    // 这既是**误报**（用户看到的是「读屏请求异常」，看不出真实原因是
+    // 「拿不到服务器地址」），又白烧一次 10 秒重试窗口。
+    //
+    // 修法：进入网络循环前就校验 base 必须是**带 host 的绝对 URI**。
+    // 不合格就立刻返回一句能指导用户的话，不发任何请求。
+    Uri? initialUri;
+    final uriParseError = visionBaseRejection(base);
+    if (uriParseError != null) {
+      _visionLog('$tag ✖ 端点地址无效：$uriParseError base="$base"', warn: true);
+      return const QuizResult(question: '', answers: []).copyWith(error: uriParseError);
+    }
+    initialUri = Uri.parse('$base/chat/completions');
+    var uri = initialUri;
     // 可变 Bearer：登录档 401 降级到匿名档时会换掉（见循环内降级分支）。
     var bearer = config.apiKey.trim();
     var authFallbackTried = false;
@@ -2115,10 +2137,23 @@ class QuizEngine {
             final fallback = await onCredentialRejected();
             if (!fallback.isUnavailable &&
                 fallback.mode == QuizVisionMode.deviceProxy) {
-              uri = Uri.parse(
-                '${fallback.baseUrl.replaceAll(RegExp(r'/+$'), '')}'
-                '/chat/completions',
-              );
+              // ⚠️ 2026-12-01：这里原来**只判 isUnavailable**，直接拼 baseUrl。
+              // 但降级路径拿不到服务器地址时 baseUrl 可能是空串 →
+              // `/chat/completions` 无 host → 抛 "No host specified in URI"，
+              // 用户看到的却是「读屏请求异常」，既误导又白烧重试窗口。
+              // 降级目标同样要过绝对 URI 校验。
+              final fbBase =
+                  fallback.baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+              final fbErr = visionBaseRejection(fbBase);
+              if (fbErr != null) {
+                _visionLog(
+                  '$tag ✖ 匿名档端点无效：$fbErr base="$fbBase"',
+                  warn: true,
+                );
+                lastError = fbErr;
+                break;
+              }
+              uri = Uri.parse('$fbBase/chat/completions');
               bearer = fallback.apiKey.trim();
               _visionLog('$tag ↻ 已切匿名档，立即重试（不退避）');
               continue;

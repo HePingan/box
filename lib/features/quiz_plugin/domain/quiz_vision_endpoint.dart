@@ -165,6 +165,44 @@ String? visionErrorCodeFrom(String? body) {
   return null;
 }
 
+/// 校验读屏端点 base 是否**可用于发请求**；不可用时返回给用户看的原因。
+///
+/// ⚠️ 2026-12-01 真机 18:13:54：
+/// ```
+/// VISION#24028 ✖ 异常 0ms: Invalid argument(s): No host specified in URI /chat/completions
+/// VISION#34677 ⚠ 代理 401（登录档）→ 尝试降级匿名设备令牌
+/// ```
+///
+/// 根因：登录档 401 后降级取匿名档，`resolveAnonymous` 拿不到服务器地址时
+/// 返回 `baseUrl = ''` 的 endpoint（[QuizVisionEndpoint.unavailable] 的
+/// baseUrl 就是空串）。而引擎的降级分支只判 `!fallback.isUnavailable`
+/// 就直接拼 `$base/chat/completions` —— 空 base 拼出 `/chat/completions`，
+/// 没有 host，Dart 的 HttpClient 抛 Invalid argument。
+///
+/// 用户看到的是「读屏请求异常」，完全看不出真实原因是「拿不到服务器地址」，
+/// 而且白烧一次 10 秒重试窗口。这属于**把内部状态泄漏成通用异常**。
+///
+/// 判据：必须是 `http`/`https` 绝对 URI **且带 host**。
+/// 返回 null 表示可用。
+String? visionBaseRejection(String base) {
+  final raw = base.trim();
+  if (raw.isEmpty) {
+    return '读屏端点地址为空（拿不到账号服务器地址）。'
+        '请检查网络后重试；若长期如此，请在「设置」里手填读屏端点。';
+  }
+  final uri = Uri.tryParse(raw);
+  if (uri == null) {
+    return '读屏端点地址格式无效：$raw';
+  }
+  if (!uri.isScheme('http') && !uri.isScheme('https')) {
+    return '读屏端点必须以 http:// 或 https:// 开头：$raw';
+  }
+  if (uri.host.trim().isEmpty) {
+    return '读屏端点缺少主机名：$raw';
+  }
+  return null;
+}
+
 String visionHttpErrorText(
   int statusCode, {
   required bool viaProxy,

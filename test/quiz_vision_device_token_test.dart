@@ -474,9 +474,45 @@ void main() {
         ),
       );
 
-      expect(anon.mode, QuizVisionMode.ownKey);
-      expect(anon.apiKey, 'sk-user-own');
+      // ⚠️ 2026-12-01 语义修正（真机 18:13:54「No host specified in URI」）：
+      //
+      // 原断言是 `expect(anon.mode, QuizVisionMode.ownKey)` —— 它锁住的实现
+      // 是「原样返回 resolveQuizVisionEndpoint(config, serverUrl: '')」，
+      // 也就是**降级拿到的还是同一个被拒的端点**，等于没降级；且该 endpoint
+      // 若 baseUrl 为空，引擎会拼出 `/chat/completions`（无 host）抛内部异常。
+      //
+      // 本测试要守的**原意**是「手填凭证的用户不碰平台这条链」——
+      // 这一条不变（issuer.calls == 0）。但返回值不该再伪装成「可用的直连档」，
+      // 而应如实说明「无法自动降级」，让用户看到可操作的提示。
       expect(issuer.calls, 0, reason: '手填凭证的用户不碰平台这条链');
+      expect(anon.isUnavailable, isTrue,
+          reason: '手填端点被拒后无法自动降级到平台匿名档，'
+              '必须如实报 unavailable，而不是返回同一个被拒端点');
+      expect(anon.baseUrl, isEmpty,
+          reason: '返回空 baseUrl 让引擎的 visionBaseRejection 拦下，'
+              '避免拼出 /chat/completions 抛 "No host specified in URI"');
+      expect(anon.errorMessage, contains('自填端点'),
+          reason: '文案要指出真实原因（自填端点无法自动降级）');
+    });
+
+    test('手填端点但指向平台代理路径 → 允许走匿名降级', () async {
+      final issuer = _FakeIssuer();
+      final store = _MemoryStore();
+      final resolver = _resolver(store: store, issuer: issuer);
+
+      final anon = await resolver.resolveAnonymous(
+        const QuizConfig(
+          allowExternalApi: true,
+          apiUrl: 'https://background.hpa888.top/api/quiz/vision',
+          apiKey: '',
+        ),
+      );
+
+      // 指向平台代理路径的地址 = 就是想用平台通道，降级应正常工作。
+      expect(anon.mode, QuizVisionMode.deviceProxy,
+          reason: '手填地址若本身就是平台代理路径，降级到设备令牌档是合理的');
+      expect(issuer.calls, greaterThan(0),
+          reason: '需要真的去签一个设备令牌');
     });
   });
 }
