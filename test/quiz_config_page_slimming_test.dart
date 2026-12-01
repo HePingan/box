@@ -172,12 +172,14 @@ void main() {
       expect(src.contains("label: const Text('恢复推荐')"), isTrue);
     });
 
-    test('宽/高滑块被移进「精确尺寸」折叠', () {
+    test('宽/高滑块被移进折叠（本轮与主题色合并为「精细调整」）', () {
       final src = _src();
-      final advIdx = src.indexOf('精确尺寸（一般不用改）');
+      // 2026-12-01 第二轮：原「精确尺寸（一般不用改）」与主题色色圈合并，
+      // 改名为「精细调整（一般不用改）」——语义更准（不只尺寸）。
+      final advIdx = src.indexOf('精细调整（一般不用改）');
       final wIdx = src.indexOf("label: '宽度'");
       final hIdx = src.indexOf("label: '高度'");
-      expect(advIdx, greaterThan(0), reason: '需要一个承载精确滑块的折叠区');
+      expect(advIdx, greaterThan(0), reason: '需要一个承载精细项的折叠区');
       expect(wIdx, greaterThan(advIdx), reason: '宽度滑块应在折叠内');
       expect(hIdx, greaterThan(advIdx), reason: '高度滑块应在折叠内');
     });

@@ -359,6 +359,22 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
     );
   }
 
+  /// 当前尺寸是否**完全不等于**任何预设。
+  ///
+  /// ⚠️ 2026-12-01 用户第三张截图暴露的一个体验坑：
+  /// 用户用右下手柄拖过悬浮窗后，`overlayWidth/Height` 变成任意值，
+  /// 于是三个预设 Chip **全都不亮** —— 看起来像"预设坏了/没生效"。
+  /// 实际上预设是好的，只是当前尺寸确实不是预设值。
+  ///
+  /// 这种情况补一句「当前：自定义」，让"没亮"有解释。
+  bool get _sizeIsCustom {
+    const presets = [(280.0, 230.0), (320.0, 300.0), (400.0, 380.0)];
+    for (final (w, h) in presets) {
+      if (_cfg.overlayWidth == w && _cfg.overlayHeight == h) return false;
+    }
+    return true;
+  }
+
   /// 主开关打开时，用一句话说明「现在到底靠什么方式搜题」。
   ///
   /// 用户看着主开关是「开」却不出答案时，最常见的原因是他其实只开了
@@ -1085,40 +1101,18 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
                   ),
                 ),
                 const SizedBox(height: AppTokens.spaceMd),
-                Text('主题色', style: Theme.of(context).textTheme.titleSmall),
-                const SizedBox(height: 8),
-                SizedBox(
-                  height: 48,
-                  child: ListView.separated(
-                    scrollDirection: Axis.horizontal,
-                    itemCount: colorOptions.length,
-                    separatorBuilder: (_, _) => const SizedBox(width: 12),
-                    itemBuilder: (_, i) {
-                      // 顺序一致后直接比索引，不再取模（取模会把越界 index 伪装成已选中）。
-                      final selected = _cfg.themeColorIndex == i;
-                      return GestureDetector(
-                        onTap: () => setState(
-                          () => _cfg = _cfg.copyWith(themeColorIndex: i),
-                        ),
-                        child: Container(
-                          width: 48,
-                          height: 48,
-                          decoration: BoxDecoration(
-                            color: colorOptions[i],
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: selected
-                                  ? AppTokens.textPrimary
-                                  : Colors.transparent,
-                              width: 3,
-                            ),
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                ),
-                const SizedBox(height: AppTokens.spaceLg),
+                // ⚠️ 2026-12-01 精简（用户第三张截图）：
+                //
+                // 原来「主题色 5 个色圈」平铺在首屏。但**悬浮窗上长按标题栏
+                // 就能直接循环换色**（cycleThemeColor，会 toast「主题色 2/5」），
+                // 那才是自然的使用路径 —— 看着窗换色，比在这排色圈里选再回头看效果准。
+                //
+                // 更要紧的是：这两条路径原来**各存各的**（原生存颜色值、Dart 存索引），
+                // 长按换色后进设置页看到的还是旧勾选，一保存颜色就跳回去。
+                // 已在 cycleThemeColor 里补了回写，两边同源。
+                //
+                // 所以这里收进高级：色圈仍可精确指定，但首屏让位给"拖/长按"这些直接操作。
+                const SizedBox(height: AppTokens.spaceSm),
                 Text('悬浮窗外观', style: Theme.of(context).textTheme.titleSmall),
                 const SizedBox(height: 8),
                 Row(
@@ -1182,9 +1176,20 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
                     ),
                   ],
                 ),
+                if (_sizeIsCustom)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      '当前：自定义 ${_cfg.overlayWidth.round()}×'
+                      '${_cfg.overlayHeight.round()}dp（拖拽出来的尺寸）',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: AppTokens.textSecondary,
+                      ),
+                    ),
+                  ),
                 const SizedBox(height: AppTokens.spaceXs),
                 Text(
-                  '也可以在悬浮窗上直接拖：按住标题栏移动位置，'
+                  '也可以直接在悬浮窗上拖：按住标题栏移动位置，'
                   '右下手柄拉大拉小。尺寸会记住。',
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: AppTokens.textSecondary,
@@ -1193,9 +1198,46 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
                 const SizedBox(height: AppTokens.spaceSm),
                 _section(
                   context,
-                  title: '精确尺寸（一般不用改）',
-                  icon: Icons.straighten_rounded,
+                  title: '精细调整（一般不用改）',
+                  icon: Icons.tune_rounded,
                   children: [
+                    Text('主题色',
+                        style: Theme.of(context).textTheme.labelMedium),
+                    const SizedBox(height: 8),
+                    Text(
+                      '也可以直接在悬浮窗上长按标题栏循环换色',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: AppTokens.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 8,
+                      children: [
+                        for (var i = 0; i < colorOptions.length; i++)
+                          GestureDetector(
+                            onTap: () => setState(
+                              () => _cfg = _cfg.copyWith(themeColorIndex: i),
+                            ),
+                            child: Container(
+                              width: 44,
+                              height: 44,
+                              decoration: BoxDecoration(
+                                color: colorOptions[i],
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: _cfg.themeColorIndex == i
+                                      ? AppTokens.textPrimary
+                                      : Colors.transparent,
+                                  width: 3,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: AppTokens.spaceMd),
                     _OverlayDimensionSlider(
                       icon: Icons.width_normal_rounded,
                       label: '宽度',
@@ -1219,7 +1261,7 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
                       },
                     ),
                     Text(
-                      '提示：这两个数值会被「在悬浮窗上拖拽」覆盖 —— '
+                      '提示：宽高会被「在悬浮窗上拖拽」覆盖 —— '
                       '拖过一次之后以拖出来的为准。',
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
                         color: AppTokens.textSecondary,

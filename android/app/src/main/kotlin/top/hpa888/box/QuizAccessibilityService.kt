@@ -1976,6 +1976,46 @@ class QuizAccessibilityService : AccessibilityService() {
             .putInt(KEY_THEME_COLOR, themeColor).apply()
         applyThemeToView(root)
         toast("主题色 ${idx + 1}/${THEME_COLORS.size}")
+        // ⚠️ 2026-12-01 修「长按换色后设置页不同步」：
+        //
+        // 原来这里只写原生 `quiz_plugin_prefs`（KEY_THEME_COLOR 存**颜色值**），
+        // 而设置页读的是 Flutter 配置里的 `themeColorIndex`（**索引**）——
+        // 两套存储互不知情，后果：
+        //   ① 长按换色 → 悬浮窗变绿 → 进设置页看，勾选的还是靛蓝；
+        //   ② 用户在设置页点一下「保存」→ 用旧的 index 覆盖 → 颜色又跳回去。
+        // 用户会以为「换色不生效 / 保存会把设置还原」。
+        //
+        // 现在长按换色**同步回写** Flutter 配置的 index，两边单一事实源。
+        syncThemeIndexToFlutterConfig(idx)
+    }
+
+    /**
+     * 把当前主题色索引回写到 Flutter 配置（`themeColorIndex`）。
+     *
+     * 只改 JSON 里那一个字段，其余原样保留 —— 绝不能整段重写配置，
+     * 否则会丢掉 Dart 侧还没落盘的其他改动。
+     */
+    private fun syncThemeIndexToFlutterConfig(idx: Int) {
+        try {
+            val prefs = getSharedPreferences(CONFIG_PREFS_NAME, Context.MODE_PRIVATE)
+            val key = if (prefs.contains(CONFIG_KEY)) {
+                CONFIG_KEY
+            } else {
+                // 兼容另一处写法（见 readCaptureConfig 的兜底分支）
+                "quiz_plugin_config"
+            }
+            val raw = prefs.getString(key, null) ?: return
+            val updated = if (Regex("\"themeColorIndex\"\\s*:\\s*\\d+").containsMatchIn(raw)) {
+                Regex("\"themeColorIndex\"\\s*:\\s*\\d+")
+                    .replaceFirst(raw, "\"themeColorIndex\":$idx")
+            } else {
+                return
+            }
+            prefs.edit().putString(key, updated).apply()
+        } catch (e: Throwable) {
+            // 回写失败不影响当前视觉效果；下次设置页保存会再对齐。
+            android.util.Log.w("QuizA11y", "同步主题色索引失败: ${e.message}")
+        }
     }
 
     private fun applyThemeToView(view: View) {
