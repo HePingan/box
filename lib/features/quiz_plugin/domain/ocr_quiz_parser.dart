@@ -117,6 +117,21 @@ class OcrQuizParser {
     r'\d{1,3}(?::\d{2}){1,2}\s*[\s|｜•·]*(设置|答题|背题|读题|收藏|速记|分享|客服|反馈|更多)?\s*[←→<>＜＞\-—–\s]*$',
   );
 
+  /// 状态栏「裸时间」：`18:41` / `9:05` / `18:41 5G`。
+  ///
+  /// ⚠️ 2026-12-02 「答错自动学习」改用整屏采集后引入的噪声。
+  /// 整屏会读到 top 状态栏，其中 `18:41` 在题干之前，被当成题干片段：
+  ///   题干 = "41\n这个标志是何含义？"  ← 实际现场
+  /// 入库后这道题的题干就永久带了个 "41"，检索再也对不上。
+  ///
+  /// 只匹配**整行就是时间**（可带网络/电量尾巴），且**必须带两位分钟**：
+  ///   · 不误伤题干里的时间（「18:41发生事故」这类题干不属于整行匹配）
+  ///   · 不误伤「2:1」这种比例（分钟必须两位）
+  static final _noiseStatusBarTime = RegExp(
+    r'^\s*\d{1,2}\s*[:：]\s*\d{2}\s*'
+    r'(?:(?:\d+(?:\.\d+)?\s*[KMG]B/s)|5G|4G|3G|WIFI|WiFi|[\d]{1,3}%|🔋|📶)*\s*$',
+  );
+
   static final _noiseContains = <RegExp>[
     RegExp(r'适用于\d+道题'),
     RegExp(r'^\d+/\d+$'),
@@ -339,6 +354,9 @@ class OcrQuizParser {
     // 导航栏时间噪点：「倒计时40:10」等（带前缀词，避免误伤题干里的时间）。
     if (_noiseTimeWithLabel.hasMatch(t)) return true;
     if (_noiseTimeInline.hasMatch(t)) return true;
+    // ⚠️ 2026-12-02 整屏采集引入的状态栏噪点：裸时间「18:41」「18:41 5G」
+    // 不拦会让题干变成 "41\n这个标志是何含义？"，入库后永久污染题干。
+    if (_noiseStatusBarTime.hasMatch(t)) return true;
     if (RegExp(r'收藏').hasMatch(t) && t.length < 12) return true;
     return false;
   }
@@ -358,6 +376,19 @@ class OcrQuizParser {
     r'相关法规|答题技巧|记忆技巧|答案解析|查看解析|技巧解析)',
   );
 
+  /// 题型标签行（题目上方的小标签）。
+  ///
+  /// ⚠️ 2026-12-02 整屏采集引入：真机屏幕题目上方有「单选 / 新规题」小标签，
+  /// 被 `!sawOption && !isAnalysisChrome(line)` 收进题干，结果：
+  ///   题干 = "新规题\n这个标志是何含义？"
+  /// 入库后题干多一行标签，永远无法命中已有题，还会不断堆积脏记录。
+  ///
+  /// 只匹配**整行**是标签，题干里出现「新规」二字不受影响。
+  static final _typeTagLine = RegExp(
+    r'^\s*(单选|多选|判断|判断对错|新规题|新规|旧规题|旧规|'
+    r'常错题|易错题|难题|重点题|VIP|精选题|模拟题|章节练习)\s*$',
+  );
+
   /// 该行是否为「解析页结构文字」而非题目正文。
   /// 供兜底搜索键构造使用：若整帧只剩这类文字，说明屏幕上没有题干，
   /// 应放弃本次检索，**绝不能**拿它当题干去搜。
@@ -369,6 +400,8 @@ class OcrQuizParser {
     final t = line.trim();
     if (t.isEmpty) return true;
     if (_isNoiseLine(t)) return true;
+    // 题型标签整行（「单选」「新规题」）不是题干 —— 整屏采集才看得到
+    if (_typeTagLine.hasMatch(t)) return true;
     // 整行只是区块标题（如「视频讲解」「相关问题」「收藏」）
     if (_analysisChrome.hasMatch(t) &&
         _analysisChrome.firstMatch(t)!.group(0)!.length >= t.replaceAll(RegExp(r'[\s\W]'), '').length) {
@@ -438,7 +471,23 @@ class OcrQuizParser {
 
   static String _cleanQuestion(String q) {
     var question = q;
-    question = question.replaceFirst(RegExp(r'^\s*\d+\s*[.、．:：]\s*'), '');
+    // ⚠️ 2026-12-02 既有缺陷：剥题目编号时把时间也剥了。
+    //
+    // 原规则 `^\s*\d+\s*[.、．:：]\s*` 对 `18:41发生交通事故…` 会把 `18:`
+    // 当题号吃掉，留下 `41发生交通事故…` —— 题干头两个字永久丢失。
+    // 这类题干入库后与正确题干对不上，永远命中不了，还会堆积脏记录。
+    //
+    // 收紧：编号只认 **1~3 位数字 + 明确的点/顿号/右括号**，
+    // 且后面不能紧跟数字（`18:41` 的 `41` 是数字 → 不是编号）。
+    // 冒号只在「后面不是数字」时才算编号（`1：题干` 常见，`18:41` 不是）。
+    question = question.replaceFirst(
+      RegExp(r'^\s*\d{1,3}\s*[.、．)）]\s*'),
+      '',
+    );
+    question = question.replaceFirst(
+      RegExp(r'^\s*\d{1,3}\s*[:：]\s*(?=\D)'),
+      '',
+    );
     question = question.replaceFirst(RegExp(r'^(单选|判断|多选)\s*'), '');
     question = question.replaceAll(RegExp(r'读题'), '');
     question = question.replaceAll('驾考宝典', '');

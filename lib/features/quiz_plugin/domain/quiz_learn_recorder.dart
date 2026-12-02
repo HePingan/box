@@ -86,6 +86,36 @@ class QuizLearnOutcome {
 class QuizLearnRecorder {
   QuizLearnRecorder._();
 
+  /// 把「答案」规范化成**选项正文**。
+  ///
+  /// ⚠️ 2026-12-02 真机缺陷：驾考宝典解析区的「答案」是**字母**（`答案 D`），
+  /// 而题库里存的是正文（`硬路肩允许行驶起点`）。若原样把 `D` 当答案：
+  ///   · `opts.firstWhere(_sameOption(o, 'D'))` 恒为空
+  ///   · 落到"答案「D」不在卷面选项里，疑似跨题串答案，不入库"
+  ///   ⇒ 学习链路对**字母答案形态**完全失效（真机上这种最普遍）。
+  ///
+  /// 映射规则：纯字母（A-H，可带 `A.`/`A、`/`A：` 前缀）→ 取对应位置选项正文。
+  /// 映射不到（越界/空选项）就返回空串，由调用方按"不入库"处理，**不猜**。
+  static String resolveAnswerText(String raw, List<String> options) {
+    final v = raw.trim();
+    if (v.isEmpty) return '';
+    // 已经是正文且能对上选项 → 直接用（文本形态答案走这里）
+    for (final o in options) {
+      if (o.trim().isNotEmpty && _sameOption(o, v)) return o.trim();
+    }
+    // 字母形态 → 映射到选项正文
+    final m = RegExp(r'^([A-Ha-h])\s*[.．、:：)）]?\s*$').firstMatch(v) ??
+        RegExp(r'^([A-Ha-h])\s*[.．、:：)）]').firstMatch(v);
+    if (m != null) {
+      final idx = m.group(1)!.toUpperCase().codeUnitAt(0) - 65;
+      if (idx >= 0 && idx < options.length) {
+        final opt = options[idx].trim();
+        if (opt.isNotEmpty) return opt;
+      }
+    }
+    return '';
+  }
+
   /// 题干归一（与 [QuizBankTextNormalizer.cleanForMatch] 口径一致）。
   static String _stemKey(String q) =>
       QuizBankTextNormalizer.cleanForMatch(q);
@@ -138,14 +168,14 @@ class QuizLearnRecorder {
   }) async {
     // ---------- 1) 前置校验：数据不完整一律不入库 ----------
     final stem = question.trim();
-    final ans = readback.correctText.trim();
+    final rawAnswer = readback.correctText.trim();
     if (stem.isEmpty) {
       return const QuizLearnOutcome(
         kind: QuizLearnKind.skipped,
         reason: '题干为空，不入库',
       );
     }
-    if (ans.isEmpty) {
+    if (rawAnswer.isEmpty) {
       return const QuizLearnOutcome(
         kind: QuizLearnKind.skipped,
         reason: '没读到「答案：」行，无法确定正确答案，不入库',
@@ -160,10 +190,24 @@ class QuizLearnRecorder {
       );
     }
     // 判定门槛：非答错场景需要显式允许
+    //
+    // ⚠️ 顺序很重要（有源码契约测试守着）：判定必须在**答案落位之前**。
+    // 否则一道"没答错但答案恰好是字母越界"的题，会先被报成"跨题串答案"，
+    // 日志把人往错误方向带。
     if (!readback.isWrong && !allowWhenNotWrong) {
       return QuizLearnOutcome(
         kind: QuizLearnKind.skipped,
         reason: '判定=${readback.verdict.name}，未答错且未开启"见答案即入库"',
+      );
+    }
+    // ⚠️ 字母答案必须映射成正文再落库，否则：
+    //   ① `_sameOption(o, 'D')` 恒为空 → 被判"跨题串答案"拒绝入库
+    //   ② 即使侥幸入库，题库里存个「D」是脏数据，下次读题永远对不上
+    final ans = resolveAnswerText(rawAnswer, opts);
+    if (ans.isEmpty) {
+      return QuizLearnOutcome(
+        kind: QuizLearnKind.skipped,
+        reason: '答案「$rawAnswer」无法映射到卷面选项，不入库',
       );
     }
     // 答案必须能对上某个选项，否则是脏数据（用户截图里那种跨题串答案）

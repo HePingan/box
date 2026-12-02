@@ -5380,15 +5380,36 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
         lastSentStemKey = stemKey
         lastQuestionSentAt = now
         Log.d(TAG, "捕获题目: $payload")
-        // ⚠️ 2026-12-01 「答错自动入库」需要原始读屏文本：
+        // ⚠️ 2026-12-02 「答错自动学习」拿不到答案行的根因修复：
         //
-        // `payload` 是 normalizeQuizText 之后的**纯题干+选项**，「答案：xxx」
-        // 和「您选择 B」都在清洗时被当噪声丢掉了 —— 而对错判定与正确答案
-        // 恰恰只存在于这两行里。
+        // `candidates` 是**按框选识别区域裁剪后**的节点（intersect 判定），
+        // 而驾考 App 的「答案 D」「您选 未命中」在选项**下方**，
+        // 用户框选时通常只框题干+选项 ⇒ 这两行永远采不到。
         //
-        // 所以额外带一个 raw 字段（candidates 原始 tokens 拼回）。
-        // 只在长度合理时携带，避免把整屏文字全塞过桥。
-        val rawForLearning = candidates.joinToString("\n").take(4000)
+        // 真机 2026-12-02 18:41 现场：
+        //   rawLines=5 lines=5 opts=4 answer=(空) sawOpt=false
+        //   RESULT 学习入库：跳过 verdict=unknown reason=没读到「答案：」行
+        // 而屏幕截图明明有 `答案 D` / `您选 未命中`（用户答错，正确答案已标出）。
+        //
+        // 学习链路必须看**整屏**（regionOverride = null），
+        // 不能沿用 `collectText(root, out, 0)` 那个区域裁剪版本。
+        // 主搜题的 payload 仍走区域裁剪 —— 那是刻意的，防止 ViewPager
+        // 预加载的相邻题页混进来（2026-12-01 事故）。
+        val rawForLearning = run {
+            val wholeScreen = mutableListOf<String>()
+            try {
+                collectText(root, wholeScreen, 0, null)
+            } catch (e: Throwable) {
+                Log.w(TAG, "collectText(wholeScreen) failed", e)
+                return@run ""
+            }
+            wholeScreen
+                .map { it.trim().replace(Regex("\\s+"), " ") }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .joinToString("\n")
+                .take(4000)
+        }
         activeChannel.invokeMethod(
             "onQuestionCaptured",
             mapOf(

@@ -71,19 +71,28 @@ class QuizAnswerReadback {
 class QuizAnswerReadbackParser {
   QuizAnswerReadbackParser._();
 
-  /// 「您选择 B」/「你的选择是B」/「已选择 C」/「我的选择：D」
+  /// 「您选择 B」/「你的选择是B」/「已选择 C」/「我的选择：D」/「您选 C」
   ///
   /// 注意：必须允许「您选择」「你选择」「已选择」「我的选择」多种写法，
   /// 不同驾考 App 文案不一样。字母限定 A-H。
+  ///
+  /// ⚠️ 2026-12-02 真机缺陷：驾考宝典的实际文案是「**您选 C 未命中**」，
+  /// 是「选」不是「选择」。原来只写 `选择` 导致：
+  ///   correctText 能取到「答案 D」，但 chosenLetter 恒为 null
+  ///   ⇒ evidence=`no-verdict` ⇒ verdict=unknown ⇒ 永远不入库。
+  /// 真机 18:41 现场 4 次捕获全是 unknown，根因就在这里。
+  ///
+  /// 把「选择」的「择」做成可选（`选择?`），两种写法一起认。
+  /// 「是|了|为」必须保留 —— 删掉会破坏「你的选择是C」（既有测试抓到）。
   static final _chosenLetter = RegExp(
-    r'(?:您|你|已|我的)?\s*(?:选择|答案)\s*(?:了|是|为)?\s*[:：]?\s*'
+    r'(?:您|你|已|我的)?\s*选(?:择)?\s*(?:了|是|为)?\s*[:：]?\s*'
     r'([A-Ha-h])'
-    r'(?![A-Za-z\u4e00-\u9fa5])',
+    r'(?![A-Za-z0-9\u4e00-\u9fa5])',
   );
 
   /// 「您选择：停车等待」这种给出正文而非字母的形态。
   static final _chosenText = RegExp(
-    r'(?:您|你|已|我的)\s*(?:选择|答案)\s*(?:了|是|为)?\s*[:：]\s*'
+    r'(?:您|你|已|我的)\s*选(?:择)?\s*(?:了|是|为)?\s*[:：]\s*'
     r'([^\s，。；;、]{1,30})',
   );
 
@@ -129,25 +138,26 @@ class QuizAnswerReadbackParser {
     // ---------- 2) 取用户选了什么 ----------
     String? chosenLetter;
     var chosenText = '';
-    final lm = _chosenLetter.firstMatch(rawText);
-    if (lm != null) {
+    // ⚠️ 2026-12-02：改用「全部匹配 + 逐个排除答案标签」。
+    // 原来只取 firstMatch，一旦首个匹配是「答案：C」这种标签行，
+    // 排除后就不再往下找，导致后面真正的「您选 D」被漏掉。
+    for (final lm in _chosenLetter.allMatches(rawText)) {
       final letter = lm.group(1)!.toUpperCase();
-      // 防御：「答案：A」也会被 _chosenLetter 匹配（模式里含「答案」）。
-      // 只有当匹配点前后出现真实的"选择"语义时才接受为作答。
+      // 「答案：A」也会被 _chosenLetter 匹配（模式里含「选」）。
+      // 只有当匹配点前后出现真实的"选择/作答"语义时才接受。
       final around = rawText.substring(
-        (lm.start - 4).clamp(0, rawText.length),
-        (lm.end + 2).clamp(0, rawText.length),
+        (lm.start - 6).clamp(0, rawText.length),
+        lm.end.clamp(0, rawText.length),
       );
-      final looksLikeChosen = around.contains('选择') || around.contains('我的');
       final looksLikeAnswerLabel = around.contains('正确答案') ||
-          (around.contains('答案') && !around.contains('选择'));
-      if (looksLikeChosen && !looksLikeAnswerLabel) {
-        chosenLetter = letter;
-        final idx = letter.codeUnitAt(0) - 'A'.codeUnitAt(0);
-        if (idx >= 0 && idx < options.length) {
-          chosenText = options[idx].trim();
-        }
+          (around.contains('答案') && !RegExp(r'您|你|我的|已').hasMatch(around));
+      if (looksLikeAnswerLabel) continue;
+      chosenLetter = letter;
+      final idx = letter.codeUnitAt(0) - 'A'.codeUnitAt(0);
+      if (idx >= 0 && idx < options.length) {
+        chosenText = options[idx].trim();
       }
+      break;
     }
     if (chosenLetter == null) {
       final tm = _chosenText.firstMatch(rawText);

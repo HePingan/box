@@ -72,7 +72,9 @@ void main() {
         questionType: 'single_choice',
       );
       expect(r.kind, QuizLearnKind.skipped);
-      expect(r.reason, contains('不在卷面选项'));
+      // 文案 2026-12-02 改为「无法映射到卷面选项」：字母答案要先映射成正文，
+      // 映射不到和"不在选项里"是同一条防线，统一成一个出口更容易守。
+      expect(r.reason, contains('无法映射到卷面选项'));
     });
   });
 
@@ -119,7 +121,7 @@ void main() {
       final ansIdx = gate.indexOf('没读到「答案：」行');
       final optIdx = gate.indexOf('选项只有');
       final verdictIdx = gate.indexOf('未答错且未开启');
-      final inOptsIdx = gate.indexOf('不在卷面选项里');
+      final inOptsIdx = gate.indexOf('无法映射到卷面选项');
       for (final (name, idx) in [
         ('题干', stemIdx),
         ('答案', ansIdx),
