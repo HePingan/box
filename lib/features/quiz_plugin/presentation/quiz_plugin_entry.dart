@@ -26,8 +26,13 @@ import '../domain/quiz_diag.dart';
 import '../domain/quiz_probe.dart';
 import '../domain/quiz_search_policy.dart';
 import '../domain/quiz_vision_presets.dart';
+import '../data/quiz_cloud_push.dart';
 import '../data/quiz_model_list_client.dart';
 import '../domain/quiz_vision_endpoint.dart';
+import '../domain/quiz_answer_readback.dart';
+import '../domain/quiz_learn_recorder.dart';
+import '../domain/quiz_learn_pending_store.dart';
+import 'quiz_question_image_store.dart';
 import '../domain/quiz_vision_usage.dart';
 import '../utils/ai_process_bridge.dart';
 
@@ -239,6 +244,42 @@ class QuizPluginEntry {
       return QuizConfig.fromJson(decoded as Map<String, dynamic>);
     } catch (_) {
       return const QuizConfig();
+    }
+  }
+
+  /// 推送一条「学习入库」的题到服务端（用户点「确认上传」才调）。
+  ///
+  /// ⚠️ 2026-12-01：用户选定策略是「确认后才推服务端」，所以这个方法是
+  /// **唯一**的上传入口，且只能由 UI 上的确认按钮触发 —— 学习链路本身
+  /// 绝不自动调用它。
+  ///
+  /// 返回 true = 推送成功（服务端已收）。
+  static Future<bool> pushLearnedItem(String questionId) async {
+    try {
+      final all = await QuizBankStorage.loadAll();
+      QuizBankItem? item;
+      for (final e in all) {
+        if (e.id == questionId) {
+          item = e;
+          break;
+        }
+      }
+      if (item == null) {
+        // 题可能已被删除/合并
+        return false;
+      }
+      final coordinator = QuizCloudPushCoordinator();
+      final result = await coordinator.pushItems([item]);
+      // 任何一类"服务端已收"都算成功（含 merged = 云端已有同题）
+      return result.submitted + result.pending + result.merged > 0;
+    } catch (e) {
+      QuizDiag.log(
+        QuizDiagStage.result,
+        '学习结果推送失败',
+        fields: {'err': e.toString().split('\n').first},
+        level: LogLevel.warn,
+      );
+      return false;
     }
   }
 
@@ -1207,6 +1248,117 @@ class QuizPluginEntry {
     );
   }
 
+  /// 「答错自动入库」——从一次自动捕获里学习正确答案。
+  ///
+  /// ⚠️ 2026-12-01 用户需求原话：
+  ///   「答对的题会自动跳到下一道题继续作答，只有答错了会停留到这道题，
+  ///     然后把这道题正确的题目信息及答案存入本地题库，如果有相同题目的题
+  ///     就把答案更新帮我覆盖服务端，如果是新题就追加更新题库」
+  ///
+  /// 用户选定：**先入本地库 + 弹一次确认，确认后才推服务端**。
+  /// 所以这里只写本地 + 进待确认队列，绝不直接发网络请求。
+  ///
+  /// 三道闸门（任一不满足就静默返回，不写任何数据）：
+  ///   ① `config.learnOnWrong` 没开 → 什么都不做（默认关）
+  ///   ② 原始文本为空 → 判不出对错（原生没带 raw 的旧版本）
+  ///   ③ `readback` 判不出对错且没开 `learnFromAnswerOnly` → 不入库
+  static Future<void> _maybeLearnFromCapture(
+    String question,
+    String rawText,
+  ) async {
+    try {
+      // ⚠️ 这里不能缓存配置：用户在设置页改了开关应立即生效，
+      // 缓存反而会出现「开了但没生效」的假象（历史踩过）。
+      final config = await loadConfig();
+      if (!config.learnOnWrong) return;
+      if (question.trim().isEmpty) return;
+      if (rawText.trim().isEmpty) {
+        // 老版本原生不传 raw：说明这次捕获拿不到「答案：」「您选择」，
+        // 判不出对错，宁可跳过也不猜。
+        QuizDiag.log(
+          QuizDiagStage.result,
+          '学习入库跳过：未收到原始读屏文本',
+          fields: {'qLen': question.length},
+          level: LogLevel.info,
+        );
+        return;
+      }
+
+      // 卷面选项：从已解析的题干里再抽一次（捕获 payload 已含选项）
+      final parsed = OcrQuizParser.parse(question);
+      final options = parsed.options;
+      final readback = QuizAnswerReadbackParser.parse(
+        rawText,
+        options: options,
+      );
+
+      // 补图：先把截图落盘，再交给记录器。
+      //
+      // ⚠️ 复用既有的 `QuizQuestionImageStore.persistBytes`（presentation 层）：
+      // 它已经做了 sha256 + dHash + 内容寻址落盘，而且和「手动上传题图」
+      // 走同一套，保证两条来源的指纹口径一致（能互相消歧）。
+      //
+      // 顺序上先做轻量判断再截图：每道题都截会让捕获明显变慢，
+      // 只在"有答案 + 有选项"（即可能入库）时才截。
+      QuizQuestionImage? savedImage;
+      final worthCapturingImage =
+          readback.correctText.trim().isNotEmpty && options.length >= 2;
+      if (worthCapturingImage) {
+        try {
+          final shot = await captureImageRegionScreenshot();
+          final bytes = shot?.bytes;
+          if (bytes != null && bytes.isNotEmpty) {
+            savedImage = await QuizQuestionImageStore.persistBytes(
+              Uint8List.fromList(bytes),
+            );
+          }
+        } catch (_) {
+          // 补图失败不影响文字入库
+        }
+      }
+
+      final outcome = await QuizLearnRecorder.record(
+        question: parsed.question.trim().isNotEmpty
+            ? parsed.question.trim()
+            : question,
+        options: options,
+        readback: readback,
+        questionType: parsed.questionType,
+        allowWhenNotWrong: config.learnFromAnswerOnly,
+        analysis: parsed.analysis,
+        imagePath: savedImage?.path,
+        imageSha256: savedImage?.sha256,
+        imagePerceptualHash: savedImage?.perceptualHash,
+      );
+
+      QuizDiag.log(
+        QuizDiagStage.result,
+        '学习入库：${outcome.label}',
+        fields: {
+          'kind': outcome.kind.name,
+          'verdict': readback.verdict.name,
+          'qLen': question.length,
+          'opts': options.length,
+          'reason': outcome.reason,
+        },
+        level: outcome.wrote ? LogLevel.info : LogLevel.info,
+      );
+
+      if (outcome.wrote) {
+        // 进待确认队列：用户确认后才推服务端（用户选定的策略）。
+        await QuizLearnPendingStore.add(outcome);
+      }
+    } catch (e) {
+      // 学习失败绝不能影响搜题主流程
+      QuizDiag.log(
+        QuizDiagStage.result,
+        '学习入库异常（已忽略）',
+        fields: {'err': e.toString().split('\n').first},
+        level: LogLevel.warn,
+      );
+    }
+  }
+
   static Future<void> _handleCapturedQuestion(
     String question,
     String method,
@@ -2002,13 +2154,28 @@ class QuizPluginEntry {
 
   /// 截取题图区域并返回 dHash。题图区域未配置时返回 null。
   static Future<String?> captureImageRegionHash() async {
+    final shot = await captureImageRegionScreenshot();
+    return shot?.dHash;
+  }
+
+  /// 截取题图区域，**同时拿到图片字节与 dHash**。
+  ///
+  /// ⚠️ 2026-12-01：原实现只取 `raw['dHash']`，把原生一并返回的 `bytes`
+  /// 丢掉了（`MainActivity.kt:381` 一直是
+  /// `result.success(mapOf("bytes" to bytes, "dHash" to dHash))`）。
+  /// 补图功能需要像素，所以抽这个统一入口，两个调用方各自取所需。
+  ///
+  /// 返回 null = 未配区域 / 服务未运行 / 超时 / 拿不到图。
+  static Future<({String? dHash, List<int>? bytes})?>
+      captureImageRegionScreenshot() async {
     final requestId = _coordinator.begin();
     try {
       final raw = await _channel
           .invokeMethod('captureImageRegionScreenshot', {'requestId': requestId})
           .timeout(captureTimeout);
       if (raw == null || raw is! Map) return null;
-      return (raw['dHash'] as String?)?.trim().toLowerCase();
+      final dHash = (raw['dHash'] as String?)?.trim().toLowerCase();
+      return (dHash: dHash, bytes: _bytesFromChannelArgs(raw));
     } on TimeoutException catch (_) {
       QuizDiag.warn(QuizDiagStage.result, '截图无响应（超时）', fields: {
         'cmd': 'captureImageRegionScreenshot',
@@ -2607,6 +2774,10 @@ class QuizPluginEntry {
         final question = args is Map
             ? (args['question']?.toString() ?? '')
             : '';
+        // ⚠️ 2026-12-01：「答错自动入库」需要原始读屏文本。
+        // `question` 是清洗后的纯题干+选项，「答案：」「您选择」都被剥掉了，
+        // 而对错判定只能靠那两行 —— 所以原生额外带了 raw。
+        final rawText = args is Map ? (args['raw']?.toString() ?? '') : '';
         try {
           if (call.method == 'manualSearch') {
             // 原生 `btn_search` 是用户**主动点**的搜索键 → 允许突破终结态冷却。
@@ -2616,6 +2787,8 @@ class QuizPluginEntry {
             await visionSearch(question);
           } else {
             await _handleCapturedQuestion(question, call.method);
+            // 学习入库：只在自动捕获路径上跑（手动/视觉搜索语义不同）。
+            await _maybeLearnFromCapture(question, rawText);
           }
         } catch (_) {
           // 自动搜题失败不影响主流程

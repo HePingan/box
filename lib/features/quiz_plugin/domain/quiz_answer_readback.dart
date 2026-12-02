@@ -1,0 +1,264 @@
+/// 从读屏/OCR 文本里抽出「用户本题选了什么」以及「本题对不对」。
+///
+/// ⚠️ 2026-12-01 用户提出「答错自动入库」功能时才建这个文件。
+///
+/// 背景事实（用户确认）：
+///   · 驾考 App **只有作答完成后**才显示「答案：xxx」解析区
+///   · 答对 → 自动跳到下一题；答错 → 停在这题
+///   · 因此「看到答案行」≈「已作答」，但**不等于知道对错**
+///
+/// 现有代码把「您选择 B」当**噪声丢掉**（`ocr_quiz_parser.dart` 的
+/// `_noiseLines` 里就有 `'您选择'`），从未用于判定作答。而「答对/答错」
+/// 是自动入库的前提 —— 判错方向就会把错答案写进题库，越用越错。
+///
+/// 判定优先级（强 → 弱）：
+///   1. 文本里有「您选择 X」+「答案：Y」→ 直接比对（最可靠）
+///   2. 有「回答正确 / 回答错误」字样 → 直接采用
+///   3. 都没有 → 返回 unknown，**绝不猜**
+///
+/// 第 3 条是硬约束：宁可让这道题不入库，也不能把「猜出来的对错」当依据。
+library;
+
+/// 一次作答的判定结果。
+enum QuizAnswerVerdict {
+  /// 明确答对。
+  correct,
+
+  /// 明确答错。
+  wrong,
+
+  /// 无法判定（没读到「您选择」，也没有「回答正确/错误」字样）。
+  ///
+  /// 调用方必须把它当「不满足入库条件」处理，不能当 correct。
+  unknown,
+}
+
+class QuizAnswerReadback {
+  const QuizAnswerReadback({
+    required this.verdict,
+    this.chosenLetter,
+    this.chosenText = '',
+    this.correctText = '',
+    this.evidence = '',
+  });
+
+  const QuizAnswerReadback.unknown()
+      : verdict = QuizAnswerVerdict.unknown,
+        chosenLetter = null,
+        chosenText = '',
+        correctText = '',
+        evidence = '';
+
+  final QuizAnswerVerdict verdict;
+
+  /// 用户选择的字母（A/B/C/D），读不到为 null。
+  final String? chosenLetter;
+
+  /// 用户选择的选项正文（若能从卷面选项里解析出来）。
+  final String chosenText;
+
+  /// App 显示的正确答案正文（来自「答案：xxx」行）。
+  final String correctText;
+
+  /// 判定依据的原文片段，写日志用（便于事后复核判定是否可信）。
+  final String evidence;
+
+  bool get isCorrect => verdict == QuizAnswerVerdict.correct;
+  bool get isWrong => verdict == QuizAnswerVerdict.wrong;
+  bool get isKnown => verdict != QuizAnswerVerdict.unknown;
+}
+
+class QuizAnswerReadbackParser {
+  QuizAnswerReadbackParser._();
+
+  /// 「您选择 B」/「你的选择是B」/「已选择 C」/「我的选择：D」
+  ///
+  /// 注意：必须允许「您选择」「你选择」「已选择」「我的选择」多种写法，
+  /// 不同驾考 App 文案不一样。字母限定 A-H。
+  static final _chosenLetter = RegExp(
+    r'(?:您|你|已|我的)?\s*(?:选择|答案)\s*(?:了|是|为)?\s*[:：]?\s*'
+    r'([A-Ha-h])'
+    r'(?![A-Za-z\u4e00-\u9fa5])',
+  );
+
+  /// 「您选择：停车等待」这种给出正文而非字母的形态。
+  static final _chosenText = RegExp(
+    r'(?:您|你|已|我的)\s*(?:选择|答案)\s*(?:了|是|为)?\s*[:：]\s*'
+    r'([^\s，。；;、]{1,30})',
+  );
+
+  /// 「回答正确」/「回答错误」/「答对了」/「答错了」/「回答不正确」
+  ///
+  /// ⚠️ 「不正确」必须显式列出：「回答不正确」里含「正确」子串，
+  /// 只按子串匹配会把它判成答对 —— 这正是本文件测试抓到的第一个缺陷。
+  static final _verdictCorrect = RegExp(r'回答正确|答对|答案正确|√|✔');
+  static final _verdictWrong =
+      RegExp(r'回答错误|回答不正确|答错|答案错误|答案不正确|×|✘|✗');
+
+  /// 「答案：xxx」行（和 ocr_quiz_parser 的 `_answerLine` 口径一致）。
+  static final _answerLine = RegExp(
+    r'^\s*(?:答案|正确答案|参考答案)\s*[:：]?\s*(.+)$',
+  );
+
+  /// 「答案：20元以上200元以下 解析：…」拆出答案正文。
+  static final _analysisSplit =
+      RegExp(r'\s*(?:解析|说明|详解|技巧)\s*[:：]?\s*');
+
+  /// 从整段捕获文本里读出作答与对错。
+  ///
+  /// [options] 是本次卷面选项正文（顺序 = A/B/C/D），用于把
+  /// 「您选择 B」翻译成正文、以及把「答案：xxx」和选项做归一对比。
+  static QuizAnswerReadback parse(
+    String rawText, {
+    List<String> options = const [],
+  }) {
+    if (rawText.trim().isEmpty) return const QuizAnswerReadback.unknown();
+
+    // ---------- 1) 先取「答案：xxx」（正确答案） ----------
+    var correctText = '';
+    for (final line in rawText.split('\n')) {
+      final m = _answerLine.firstMatch(line.trim());
+      if (m != null) {
+        final v = m.group(1)!.trim();
+        // 去掉行尾的解析部分
+        correctText = v.split(_analysisSplit).first.trim();
+        if (correctText.isNotEmpty) break;
+      }
+    }
+
+    // ---------- 2) 取用户选了什么 ----------
+    String? chosenLetter;
+    var chosenText = '';
+    final lm = _chosenLetter.firstMatch(rawText);
+    if (lm != null) {
+      final letter = lm.group(1)!.toUpperCase();
+      // 防御：「答案：A」也会被 _chosenLetter 匹配（模式里含「答案」）。
+      // 只有当匹配点前后出现真实的"选择"语义时才接受为作答。
+      final around = rawText.substring(
+        (lm.start - 4).clamp(0, rawText.length),
+        (lm.end + 2).clamp(0, rawText.length),
+      );
+      final looksLikeChosen = around.contains('选择') || around.contains('我的');
+      final looksLikeAnswerLabel = around.contains('正确答案') ||
+          (around.contains('答案') && !around.contains('选择'));
+      if (looksLikeChosen && !looksLikeAnswerLabel) {
+        chosenLetter = letter;
+        final idx = letter.codeUnitAt(0) - 'A'.codeUnitAt(0);
+        if (idx >= 0 && idx < options.length) {
+          chosenText = options[idx].trim();
+        }
+      }
+    }
+    if (chosenLetter == null) {
+      final tm = _chosenText.firstMatch(rawText);
+      if (tm != null && !tm.group(1)!.contains('答案')) {
+        chosenText = tm.group(1)!.trim();
+      }
+    }
+
+    // ---------- 3) 明确的对错字样（最直接） ----------
+    // 先判「错误」再判「正确」：中文里「回答不正确」含「正确」子串，
+    // 顺序反了会把答错判成答对。
+    final hasWrong = _verdictWrong.hasMatch(rawText);
+    final hasCorrect = _verdictCorrect.hasMatch(rawText);
+    if (hasWrong) {
+      return QuizAnswerReadback(
+        verdict: QuizAnswerVerdict.wrong,
+        chosenLetter: chosenLetter,
+        chosenText: chosenText,
+        correctText: correctText,
+        evidence: 'answer-mark:wrong',
+      );
+    }
+    if (hasCorrect && !hasWrong) {
+      return QuizAnswerReadback(
+        verdict: QuizAnswerVerdict.correct,
+        chosenLetter: chosenLetter,
+        chosenText: chosenText,
+        correctText: correctText,
+        evidence: 'answer-mark:correct',
+      );
+    }
+
+    // ---------- 4) 比对「选了什么」与「正确答案」 ----------
+    if (correctText.isNotEmpty) {
+      // 4a. 卷面答案是字母（「答案：B」）+ 我们有作答字母
+      final ansLetter = _extractAnswerLetter(correctText);
+      if (ansLetter != null && chosenLetter != null) {
+        final same = ansLetter == chosenLetter;
+        return QuizAnswerReadback(
+          verdict: same ? QuizAnswerVerdict.correct : QuizAnswerVerdict.wrong,
+          chosenLetter: chosenLetter,
+          chosenText: chosenText,
+          correctText: correctText,
+          evidence: 'letter:$chosenLetter vs $ansLetter',
+        );
+      }
+      // 4b. 文本比对
+      if (chosenText.isNotEmpty) {
+        final same = _sameOptionText(chosenText, correctText);
+        return QuizAnswerReadback(
+          verdict: same ? QuizAnswerVerdict.correct : QuizAnswerVerdict.wrong,
+          chosenLetter: chosenLetter,
+          chosenText: chosenText,
+          correctText: correctText,
+          evidence: 'text:$chosenText vs $correctText',
+        );
+      }
+    }
+
+    // ---------- 5) 判不出来就是判不出来 ----------
+    return QuizAnswerReadback(
+      verdict: QuizAnswerVerdict.unknown,
+      chosenLetter: chosenLetter,
+      chosenText: chosenText,
+      correctText: correctText,
+      evidence: 'no-verdict'
+          '${chosenLetter == null ? '' : ' chosen=$chosenLetter'}'
+          '${correctText.isEmpty ? '' : ' ans=$correctText'}',
+    );
+  }
+
+  /// 「B」/「B. xxx」/「选B」里的字母。
+  static String? _extractAnswerLetter(String s) {
+    final m = RegExp(r'^\s*([A-Ha-h])(?![A-Za-z])').firstMatch(s);
+    return m?.group(1)?.toUpperCase();
+  }
+
+  /// 两个选项正文是否指同一个选项。
+  ///
+  /// 归一化口径与 `QuizBankTextNormalizer.normalizeOption` 保持一致的思路：
+  /// 去空白、去标点、统一全半角符号；额外容忍「200-500元 / 200元以上500元以下」
+  /// 这种区间写法的差异（题库与卷面常不同写法）。
+  static bool _sameOptionText(String a, String b) {
+    final na = _norm(a);
+    final nb = _norm(b);
+    if (na.isEmpty || nb.isEmpty) return false;
+    if (na == nb) return true;
+    if (na.contains(nb) || nb.contains(na)) return true;
+    // 区间数值等价：「200-500」≡「200以上500以下」
+    return _numericRange(na) != null &&
+        _numericRange(na) == _numericRange(nb);
+  }
+
+  static String _norm(String s) => s
+      .replaceAll(RegExp(r'\s+'), '')
+      .replaceAll('，', '')
+      .replaceAll(',', '')
+      .replaceAll('。', '')
+      .replaceAll('．', '.')
+      .replaceAll('－', '-')
+      .replaceAll('—', '-')
+      .replaceAll('～', '-')
+      .replaceAll('~', '-');
+
+  /// 「200-500元」「200元以上500元以下」「20~200」→ (20, 200)
+  static (num, num)? _numericRange(String s) {
+    final m = RegExp(r'(\d+(?:\.\d+)?)\D{0,4}(\d+(?:\.\d+)?)').firstMatch(s);
+    if (m == null) return null;
+    final a = num.tryParse(m.group(1)!);
+    final b = num.tryParse(m.group(2)!);
+    if (a == null || b == null) return null;
+    return (a < b ? a : b, a < b ? b : a);
+  }
+}

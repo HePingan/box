@@ -38,6 +38,19 @@ class QuizConfig {
     /// 考试模式悬浮窗尺寸：small / standard / large。
     this.examOverlaySize = 'standard',
 
+    /// ⚠️ 2026-12-01 「答错自动入库」总开关。
+    ///
+    /// **默认关闭**：这个功能会写题库、进而推服务端。用户没主动开之前
+    /// 绝不能自己动数据 —— 一旦误判就是"越用越错"，且不可逆。
+    /// 开启后行为见 `quiz_learn_recorder.dart` 的注释。
+    this.learnOnWrong = false,
+
+    /// 是否连「没答错的题」（只读到答案、没看到"您选择"）也入库。
+    ///
+    /// 用户要求两种都要，但**分开统计**：新题/改答案各自计数，
+    /// 且这个子开关默认关 —— 只有答错是最强信号。
+    this.learnFromAnswerOnly = false,
+
     /// 题图比对区域（屏幕像素比例 0~1）；为空表示不启用图像消歧。
   });
 
@@ -107,6 +120,12 @@ class QuizConfig {
   /// 考试模式悬浮窗尺寸：small / standard / large。
   final String examOverlaySize;
 
+  /// 答错自动入库总开关（默认关，见构造器注释）。
+  final bool learnOnWrong;
+
+  /// 没答错的题也入库（默认关）。
+  final bool learnFromAnswerOnly;
+
   /// 题图比对区域（屏幕像素比例 0~1）；为空表示不启用图像消歧。
 
   QuizConfig copyWith({
@@ -133,6 +152,8 @@ class QuizConfig {
     bool? autoExamOnLeaveApp,
     String? autoExamPackages,
     String? examOverlaySize,
+    bool? learnOnWrong,
+    bool? learnFromAnswerOnly,
   }) {
     return QuizConfig(
       enabled: enabled ?? this.enabled,
@@ -158,6 +179,8 @@ class QuizConfig {
       autoExamOnLeaveApp: autoExamOnLeaveApp ?? this.autoExamOnLeaveApp,
       autoExamPackages: autoExamPackages ?? this.autoExamPackages,
       examOverlaySize: examOverlaySize ?? this.examOverlaySize,
+      learnOnWrong: learnOnWrong ?? this.learnOnWrong,
+      learnFromAnswerOnly: learnFromAnswerOnly ?? this.learnFromAnswerOnly,
     );
   }
 
@@ -185,6 +208,8 @@ class QuizConfig {
     'autoExamOnLeaveApp': autoExamOnLeaveApp,
     'autoExamPackages': autoExamPackages,
     'examOverlaySize': examOverlaySize,
+    'learnOnWrong': learnOnWrong,
+    'learnFromAnswerOnly': learnFromAnswerOnly,
   };
 
   factory QuizConfig.fromJson(Map<String, dynamic> json) {
@@ -224,6 +249,10 @@ class QuizConfig {
       examOverlaySize:
           _parseExamOverlaySize(json['examOverlaySize'] as String?) ??
           'standard',
+      // ⚠️ 必须读回来，否则重启后开关丢失：
+      // 用户开了「答错自动入库」，重启变回关，等于功能静默失效。
+      learnOnWrong: (json['learnOnWrong'] as bool?) ?? false,
+      learnFromAnswerOnly: (json['learnFromAnswerOnly'] as bool?) ?? false,
     );
   }
 

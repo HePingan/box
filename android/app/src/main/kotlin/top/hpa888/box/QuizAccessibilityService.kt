@@ -5380,7 +5380,22 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
         lastSentStemKey = stemKey
         lastQuestionSentAt = now
         Log.d(TAG, "捕获题目: $payload")
-        activeChannel.invokeMethod("onQuestionCaptured", mapOf("question" to payload))
+        // ⚠️ 2026-12-01 「答错自动入库」需要原始读屏文本：
+        //
+        // `payload` 是 normalizeQuizText 之后的**纯题干+选项**，「答案：xxx」
+        // 和「您选择 B」都在清洗时被当噪声丢掉了 —— 而对错判定与正确答案
+        // 恰恰只存在于这两行里。
+        //
+        // 所以额外带一个 raw 字段（candidates 原始 tokens 拼回）。
+        // 只在长度合理时携带，避免把整屏文字全塞过桥。
+        val rawForLearning = candidates.joinToString("\n").take(4000)
+        activeChannel.invokeMethod(
+            "onQuestionCaptured",
+            mapOf(
+                "question" to payload,
+                "raw" to rawForLearning,
+            ),
+        )
     }
 
     private fun resolveChannel(): MethodChannel? {

@@ -733,7 +733,7 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
                         quizVisionPresetById(_presetId).hint,
                         style: Theme.of(context).textTheme.bodySmall?.copyWith(
                               color: _presetId == 'deepseek'
-                                  ? AppTokens.warning
+                                  ? AppTokens.amber
                                   : AppTokens.textSecondary,
                             ),
                       ),
@@ -903,6 +903,80 @@ class _QuizConfigSheetState extends State<_QuizConfigSheet> {
                     ),
                   ],
                 ),
+              ],
+            ),
+
+            // 折叠区 3：自动学习（答错自动入库）
+            _section(
+              context,
+              title: '自动学习',
+              icon: Icons.school_rounded,
+              children: [
+                // ⚠️ 2026-12-01 用户需求：
+                //   「答对的题会自动跳到下一道题继续作答，只有答错了会停留到
+                //     这道题，然后把这道题正确的题目信息及答案存入本地题库，
+                //     如果有相同题目的题就把答案更新帮我覆盖服务端，
+                //     如果是新题就追加更新题库」
+                //
+                // 已确认的策略：**先入本地库 + 弹一次确认，确认后才推服务端**。
+                // 所以这个开关默认关 —— 它会写题库、进而推服务端，
+                // 用户没主动开之前绝不能自己动数据。
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('答错时自动学习正确答案'),
+                  subtitle: const Text(
+                    '只在你答错后记（此时 App 会停在本题并显示正确答案）。'
+                    '先存本地，确认后才推服务端',
+                  ),
+                  value: _cfg.learnOnWrong,
+                  onChanged: (v) async {
+                    setState(() => _cfg = _cfg.copyWith(learnOnWrong: v));
+                    await QuizPluginEntry.saveConfig(_cfg);
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            v
+                                ? '已开启：答错后自动记录正确答案（存本地，待你确认再上传）'
+                                : '已关闭：不再自动学习',
+                          ),
+                        ),
+                      );
+                    }
+                  },
+                ),
+                if (_cfg.learnOnWrong) ...[
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('没答错也记（只看答案）'),
+                    subtitle: const Text(
+                      '读到正确答案就入库，不必等你答错。'
+                      '信号比答错弱，建议先观察一阵再开',
+                    ),
+                    value: _cfg.learnFromAnswerOnly,
+                    onChanged: (v) async {
+                      setState(
+                        () => _cfg = _cfg.copyWith(learnFromAnswerOnly: v),
+                      );
+                      await QuizPluginEntry.saveConfig(_cfg);
+                    },
+                  ),
+                  const SizedBox(height: AppTokens.spaceXs),
+                  // 待确认队列：用户确认后才推服务端
+                  _LearnPendingList(
+                    onChanged: () => setState(() {}),
+                  ),
+                ] else
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      '开启后：答错的题会把「题干 + 选项 + 正确答案」存进本地题库；'
+                      '已有同题会更新答案，新题会追加。都先落本地，你确认后才上传。',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: AppTokens.textSecondary,
+                      ),
+                    ),
+                  ),
               ],
             ),
 
@@ -1387,5 +1461,183 @@ String _displayModeHint(String mode) {
       return '不自动弹出，只在 App 内手动搜题。';
     default:
       return '用通知栏显示答案，稳定但要去下拉看。适合开不了无障碍时用。';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 待确认学习队列 — 用户确认后才推服务端
+//
+// ⚠️ 2026-12-01 用户选定策略：「答错 → 先入本地库 + 弹一次确认，
+// 确认后才推服务端」。所以本地写入后进这里排队，绝不自动上传。
+// ---------------------------------------------------------------------------
+
+class _LearnPendingList extends StatefulWidget {
+  const _LearnPendingList({required this.onChanged});
+
+  final VoidCallback onChanged;
+
+  @override
+  State<_LearnPendingList> createState() => _LearnPendingListState();
+}
+
+class _LearnPendingListState extends State<_LearnPendingList> {
+  List<QuizLearnPendingEntry> _entries = const [];
+  bool _loading = true;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _reload();
+  }
+
+  Future<void> _reload() async {
+    final list = await QuizLearnPendingStore.load();
+    if (!mounted) return;
+    setState(() {
+      _entries = list.where((e) => e.queued).toList()
+        ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+      _loading = false;
+    });
+  }
+
+  Future<void> _pushOne(QuizLearnPendingEntry e) async {
+    setState(() => _busy = true);
+    try {
+      final ok = await QuizPluginEntry.pushLearnedItem(e.questionId);
+      await QuizLearnPendingStore.markPushed(
+        e.questionId,
+        error: ok ? '' : '推送失败，稍后重试',
+      );
+      if (mounted && ok) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('已推送到服务端')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+      await _reload();
+      widget.onChanged();
+    }
+  }
+
+  Future<void> _discardOne(QuizLearnPendingEntry e) async {
+    await QuizLearnPendingStore.markPushed(e.questionId, error: '用户丢弃');
+    await _reload();
+    widget.onChanged();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 8),
+        child: LinearProgressIndicator(minHeight: 2),
+      );
+    }
+    if (_entries.isEmpty) {
+      return Text(
+        '暂无待确认的学习记录',
+        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: AppTokens.textSecondary,
+            ),
+      );
+    }
+    final updates = _entries.where((e) => e.isAnswerUpdate).length;
+    final news = _entries.length - updates;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // 用户要求「新题和改答案分开统计」
+        Text(
+          '待确认 ${_entries.length} 条：新题 $news ｜ 改答案 $updates',
+          style: Theme.of(context).textTheme.labelMedium,
+        ),
+        const SizedBox(height: 6),
+        for (final e in _entries.take(5))
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: AppTokens.surface,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: AppTokens.divider),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: e.isAnswerUpdate
+                              ? AppTokens.amber.withValues(alpha: 0.15)
+                              : AppTokens.violet.withValues(alpha: 0.15),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          e.isAnswerUpdate ? '改答案' : '新题',
+                          style: Theme.of(context)
+                              .textTheme
+                              .labelSmall
+                              ?.copyWith(
+                                color: e.isAnswerUpdate
+                                    ? AppTokens.amber
+                                    : AppTokens.violet,
+                              ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          e.question,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    e.isAnswerUpdate
+                        ? '答案：「${e.previousAnswer}」→「${e.correctAnswer}」'
+                        : '答案：${e.correctAnswer}',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: AppTokens.textSecondary,
+                        ),
+                  ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      TextButton(
+                        onPressed: _busy ? null : () => _discardOne(e),
+                        child: const Text('丢弃'),
+                      ),
+                      const SizedBox(width: 4),
+                      FilledButton.tonal(
+                        onPressed: _busy ? null : () => _pushOne(e),
+                        child: const Text('确认上传'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        if (_entries.length > 5)
+          Text(
+            '还有 ${_entries.length - 5} 条…',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: AppTokens.textSecondary,
+                ),
+          ),
+      ],
+    );
   }
 }
