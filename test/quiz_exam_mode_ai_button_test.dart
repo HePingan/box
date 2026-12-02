@@ -80,15 +80,38 @@ void main() {
       );
     });
 
-    test('btn_more 仍应在考试模式隐藏（低频项，保持界面干净）', () {
+    test('★ btn_more 必须保留在考试模式（2026-12-02 修正旧结论）', () {
+      // ⚠️ 旧结论作废：本用例原名「btn_more 仍应在考试模式隐藏（低频项，
+      // 保持界面干净）」并断言 hideIds 含 btn_more。
+      //
+      // 2026-12-02 真机（1.21.89+446）用户截图推翻了它：
+      //   标题栏只剩「未命中」胶囊 + AI，⋯/眼睛/录入/框选全部消失。
+      //
+      // 原因是「隐藏 ⋯」与「窄窗收拢」两个各自合理的机制合起来致命：
+      //   · 窗宽仅 62% 屏宽（用户要求别挡题）→ 5 键需 233dp 放不下
+      //     （实测所有常见机型可用 165~231dp）→ 收拢分支把
+      //     框选/录入 置 GONE，功能**全靠 ⋯ 菜单承接**；
+      //   · 考试模式又把 ⋯ 本身隐藏 ⇒ 承接者消失 ⇒ 低频功能彻底失联。
+      //
+      // 结论：⋯ 是窄窗下唯一的功能总入口，不是"装饰性低频项"。
+      // 极简 chrome 可以做，但只能收视觉噪音，不能把总入口本身收掉。
+      // 真正该收的是 probe/search/collapse/font/resize_handle。
       final hideIdsBlock = RegExp(
         r'val hideIds = intArrayOf\((.*?)\)',
         dotAll: true,
       ).firstMatch(kt);
+      expect(hideIdsBlock, isNotNull, reason: '应能找到 hideIds 数组');
+
+      // 先把行注释剥掉，避免注释里提到 btn_more 造成误判
+      final codeOnly = hideIdsBlock![1]!
+          .split('\n')
+          .map((l) => l.replaceAll(RegExp(r'//.*$'), ''))
+          .join('\n');
+
       expect(
-        hideIdsBlock![1]!,
-        contains('R.id.btn_more'),
-        reason: '更多菜单考试模式应收起',
+        codeOnly,
+        isNot(contains('R.id.btn_more')),
+        reason: '⋯ 是窄窗收拢后唯一的功能入口，隐藏它会让框选/录入彻底无法访问',
       );
     });
   });

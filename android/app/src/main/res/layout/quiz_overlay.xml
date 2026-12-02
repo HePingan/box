@@ -384,6 +384,14 @@
                 android:visibility="gone"
                 android:scrollbars="vertical">
 
+                <!-- ⚠️ 2026-12-02 用户反馈「AI 搜题过程排版溢出边框」。
+                     现场文本形如：
+                       ① 读屏截图777KB -> 压缩至371KB -> base64 494KB
+                     这类串大量「数字+英文+箭头」且**没有空格**，
+                     默认 breakStrategy=high_quality 会为了美观拒绝在
+                     数字/英文串中间断行 → 整行一路右伸、被父容器裁掉，
+                     视觉上就是"文字穿出左边框"。
+                     改用 simple + 允许任意位置断行，保证永不溢出。 -->
                 <TextView
                     android:id="@+id/tv_ai_process"
                     android:layout_width="match_parent"
@@ -396,7 +404,9 @@
                     android:textColor="@color/quiz_overlay_text_muted"
                     android:textSize="12sp"
                     android:lineSpacingExtra="3dp"
-                    android:textIsSelectable="true" />
+                    android:textIsSelectable="true"
+                    android:breakStrategy="simple"
+                    android:hyphenationFrequency="none" />
             </ScrollView>
         </LinearLayout>
     </LinearLayout>

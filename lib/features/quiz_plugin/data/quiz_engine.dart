@@ -2004,7 +2004,28 @@ class QuizEngine {
           ],
         },
       ],
-      'max_tokens': 1200,
+      // ⚠️ 2026-12-02 真机 `finish=length` 复发的关键修复。
+      //
+      // 现场（1.21.89+446，20:55）：
+      //   ← HTTP200 13933ms finish=length content=空 reasoning=3961字
+      //     tokens(p=753, c=1200)
+      //
+      // 读法：模型把 **1200 个输出 token 全烧在思维链上**（reasoning 3961 字），
+      // 正文一个字都没轮上就撞到 max_tokens 天花板（finish=length），
+      // 于是 content 为空 ⇒ 解析不出 JSON ⇒ 读屏失败。
+      //
+      // 这不是网络问题、也不是模型不会做题 —— 是**预算被推理吃干**。
+      // 同日另一题（20:55:21）reasoning 也到了 3961 字，几乎一模一样。
+      //
+      // 之前 `enable_thinking:false` / `tool_choice:none` 都试过，该渠道**忽略**；
+      // 唯一可靠的杠杆就是给够额度。visionPrompt 要求的 JSON 本身只有 ~60 token，
+      // 但推理动辄 3000+ 字（≈2000+ token），所以 1200 明显不够。
+      //
+      // 取 4000：实测 reasoning 高峰 ~3961 字（中文约 1.5 字/token ⇒ ~2600 token），
+      // 加正文 60 token 也还剩余量；同时不至于让失控推理跑太久（仍有 45s 硬顶兜着）。
+      //
+      // ⚠️ 别为了"省额度"把它调回 1200 —— 那会直接让 thinking 型渠道全面失败。
+      'max_tokens': 4000,
       'temperature': 0,
       // ⚠️ 实测（2026-09-13）：关思考的参数被该渠道忽略，真正有效的是
       // tool_choice=none —— 从 API 层直接禁止工具调用，比提示词约束更硬。

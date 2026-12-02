@@ -2209,7 +2209,21 @@ class QuizAccessibilityService : AccessibilityService() {
         val hideIds = intArrayOf(
             R.id.btn_probe,
             R.id.btn_search,
-            R.id.btn_more,
+            // ⚠️ 2026-12-02 真机 bug：`btn_more`(⋯) **绝对不能进 hideIds**。
+            //
+            // 现象（用户截图，1.21.89+446）：悬浮窗标题栏只剩「未命中」胶囊 + AI，
+            // ⋯ / 眼睛 / 录入 / 框选**全部消失**，用户以为功能没了。
+            //
+            // 根因是两个机制打架：
+            //   ① 考试模式把 btn_more 加入 suppressed（本来为了"极简 chrome"）；
+            //   ② 窗宽只有 62% 屏宽（用户要求别挡题），5 个按钮物理上放不下
+            //      （实测所有常见机型 62% 窗宽 = 165~231dp < 需求 233dp），
+            //      于是 applyTitleBarCollapseIfNeeded 走"收拢"分支：
+            //      region/entry → GONE，功能**全塞进 ⋯ 菜单**。
+            //   ①+② 合起来 = 低频功能既不在标题栏、也没有 ⋯ 入口 ⇒ 彻底失联。
+            //
+            // ⋯ 是窄窗下唯一的功能总入口，必须常驻。极简要做也只能收视觉噪音，
+            // 不能把入口本身收掉（否则等于删功能）。
             R.id.btn_collapse,
             R.id.btn_font,
             R.id.resize_handle,
@@ -3803,6 +3817,19 @@ class QuizAccessibilityService : AccessibilityService() {
             if (pkg == packageName) return true
             if (pkg == "com.android.systemui") return true
             if (pkg.startsWith("com.android.systemui")) return true
+            // ⚠️ 2026-12-02：系统设置页也不算「答题 App」。
+            //
+            // 真机现场（1.21.89+446，20:55）：用户停在「设置 → 无障碍」页，
+            // 我们的服务描述文案被当成题干采走：
+            //   PARSE parsed qLen=31
+            //   q="答题助手：自动捕获屏幕上的题目并搜索答案，结果展示在悬浮窗中。"
+            // 然后拿这句去搜题库（必然查不到），再触发 AI 读屏（白烧 14s + 额度）。
+            //
+            // 设置页/权限页/桌面都属于「用户没在看题」的场景，一律不采。
+            if (pkg == "com.android.settings") return true
+            if (pkg.startsWith("com.android.settings")) return true
+            if (pkg.contains("launcher", ignoreCase = true)) return true
+            if (pkg.contains("permissioncontroller", ignoreCase = true)) return true
             return false
         }
 
@@ -3832,8 +3859,15 @@ class QuizAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 3) 兜底：仍返回 active（可能 null）
-        return rootInActiveWindow
+        // 3) 兜底：仍返回 active，但**同样要过自/系统/非答题 App 过滤**。
+        //
+        // ⚠️ 2026-12-02：原来无条件 `return rootInActiveWindow`，
+        // 于是用户停在设置页时"兜底"会把设置页交出去当题目源，
+        // 上面第 1、2 步的过滤全白做（实测采到了无障碍服务描述文案）。
+        return rootInActiveWindow?.takeIf {
+            val pkg = it.packageName?.toString().orEmpty()
+            !isSelfOrSystem(pkg)
+        }
     }
 
     /**
