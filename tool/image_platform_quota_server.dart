@@ -2324,16 +2324,104 @@ class PlatformQuotaServer {
     final duplicate = sameContent.any((q) => quizImagesMatch(q, question));
     final sameContentDifferentImage =
         sameContent.isNotEmpty && !duplicate && quizHasKnownImage(question);
+
+    // ⚠️ 2026-12-02 「答错自动学习」要能真正改进服务端题库。
+    //
+    // 旧行为：判重用**含答案**的 identityKey。客户端学到新答案后提交，
+    // 题干和选项都相同 → 算出不同的 identityKey → 落进 `pending`，
+    // 而 admin 审批那侧又会因为「题干与完整选项集已存在」直接 409，
+    // 于是**答案永远改不掉**。历史证据：quizSubmissions 里 13 条
+    // `merged` 全是「正式题库已存在相同题目」且 linkedQuestionId 为 null。
+    //
+    // 新行为：先按「题干 + 选项（不含答案）」找同题。
+    //   · 找不到 → 照旧进 pending（真·新题）
+    //   · 找到且答案不同 → **就地更新已有题**（这正是用户要的"覆盖服务端"）
+    //   · 找到且答案相同 → merged（本来就有，无需动）
+    //
+    // 🔒 安全边界（题库硬约束，「同题干不同答案」合法且必须保留）：
+    //   1. 必须**选项集合也完全一致**才算同题 —— 图片题虽题干相同
+    //      （「这个标志是何含义？」），但选项组合各不相同，因此不会被误合并。
+    //   2. 仅题干相同、选项不同 → 不动任何已有题，落 pending 走人工审核。
+    //   3. 命中多条同题（存量历史重复）且答案互斥 → 不猜，落 pending。
+    final stemAndOptionsKey = quizStemOptionsKey(
+      question.question,
+      question.options,
+    );
+    final sameQuestion = store.quizQuestions.values
+        .where(
+          (q) =>
+              q.status == 'published' &&
+              quizStemOptionsKey(q.question, q.options) == stemAndOptionsKey,
+        )
+        .toList();
+    final distinctAnswers = sameQuestion
+        .map((q) => _normalizeQuizAnswer(q.correctAnswer))
+        .toSet();
+
+    QuizQuestion? overwritten;
+    String learnNote = '';
+    if (sameQuestion.length == 1 &&
+        distinctAnswers.length == 1 &&
+        distinctAnswers.first != _normalizeQuizAnswer(question.correctAnswer)) {
+      final target = sameQuestion.first;
+      overwritten = QuizQuestion(
+        id: target.id,
+        // 答案变了 identityKey 必须跟着重算（同 admin 更新路径的口径）。
+        identityKey: quizIdentityKey(
+          target.question,
+          target.options,
+          question.correctAnswer,
+        ),
+        question: target.question,
+        type: target.type,
+        options: target.options,
+        correctAnswer: question.correctAnswer,
+        analysis: question.analysis.isNotEmpty
+            ? question.analysis
+            : target.analysis,
+        category: target.category,
+        source: target.source,
+        status: target.status,
+        revision: target.revision + 1,
+        createdAt: target.createdAt,
+        updatedAt: DateTime.now(),
+        // 补图必须连指纹一起入库，否则引擎取不到像素特征。
+        // 只在原记录没图时补，不覆盖已有图。
+        image: quizHasKnownImage(target) ? target.image : question.image,
+        imageSha256: quizHasKnownImage(target)
+            ? target.imageSha256
+            : question.imageSha256,
+        imagePerceptualHash: quizHasKnownImage(target)
+            ? target.imagePerceptualHash
+            : question.imagePerceptualHash,
+        imageRegionHash: quizHasKnownImage(target)
+            ? target.imageRegionHash
+            : question.imageRegionHash,
+        imageStatus: target.imageStatus,
+        issueReason: target.issueReason,
+      );
+      store.quizQuestions[target.id] = overwritten;
+      store.recordQuizChange(target.id, 'upsert');
+      learnNote = '学习更新：答案「${target.correctAnswer}」→「${question.correctAnswer}」';
+    }
+
     final submission = QuizSubmission(
       id: question.id,
       question: question,
       submitterUserId: account.id,
-      status: duplicate ? 'merged' : 'pending',
+      status: overwritten != null
+          ? 'approved'
+          : (duplicate ? 'merged' : 'pending'),
       submittedAt: DateTime.now(),
-      reviewNote: duplicate
-          ? '正式题库已存在相同题目与图片'
-          : (sameContentDifferentImage ? '同文不同图，进入补图审核' : ''),
+      reviewNote: overwritten != null
+          ? learnNote
+          : (duplicate
+              ? '正式题库已存在相同题目与图片'
+              : (sameContentDifferentImage ? '同文不同图，进入补图审核' : '')),
     );
+    if (overwritten != null) {
+      submission.reviewedAt = DateTime.now();
+    }
     store.quizSubmissions[submission.id] = submission;
     await store.save();
     await jsonResponse(
@@ -3386,10 +3474,43 @@ class PlatformQuotaServer {
         submission.status = 'merged';
         submission.linkedQuestionId = duplicate.id;
       } else {
-        final published = submission.question.copyWith(
-          id: store.nextQuizQuestionId(),
-          status: 'published',
-        );
+        // ⚠️ 2026-12-02 修复「新题隐身」：审批通过的新题若没带 category，
+        // 会落进空分类，而客户端 `/api/quiz/catalogs` 是按分类枚举的
+        // （只列有 published 题的分类）—— 于是这些题**服务端有、客户端拉不到**。
+        //
+        // 实测：批量批准 68 条后 published=3593，但 catalogs 仍报 3525，
+        // 差额正好是这 68 条空分类题。
+        //
+        // `QuizQuestion.copyWith` 不支持改 category，所以这里直接重建对象。
+        final publishedId = store.nextQuizQuestionId();
+        final needsCategory = submission.question.category.trim().isEmpty;
+        final published = needsCategory
+            ? QuizQuestion(
+                id: publishedId,
+                identityKey: submission.question.identityKey,
+                question: submission.question.question,
+                type: submission.question.type,
+                options: submission.question.options,
+                correctAnswer: submission.question.correctAnswer,
+                analysis: submission.question.analysis,
+                category: _defaultQuizCategory(store),
+                source: submission.question.source,
+                status: 'published',
+                revision: submission.question.revision,
+                createdAt: submission.question.createdAt,
+                updatedAt: DateTime.now(),
+                image: submission.question.image,
+                imageSha256: submission.question.imageSha256,
+                imagePerceptualHash:
+                    submission.question.imagePerceptualHash,
+                imageRegionHash: submission.question.imageRegionHash,
+                imageStatus: submission.question.imageStatus,
+                issueReason: submission.question.issueReason,
+              )
+            : submission.question.copyWith(
+                id: publishedId,
+                status: 'published',
+              );
         store.quizQuestions[published.id] = published;
         store.recordQuizChange(published.id, 'upsert');
         submission.status = 'approved';
@@ -4067,12 +4188,6 @@ class PlatformQuotaServer {
     'openWatchLater',
     // 2026-10-30：动漫壁纸图库（自托管静态资源 + 清单 JSON）。
     'openWallpaperGallery',
-    // 2026-11-22：通用动作。此前 12 个动作里 11 个都是「跳某个内置页面」，
-    // 自定义插件实质是快捷方式 —— 第三方造不出一件新功能。
-    // openUrl：打开一个 https 网址（App 侧会先弹确认框显示域名）。
-    'openUrl',
-    // httpProbe：探活一个 https 网址，状态码与耗时显示在 App 里。
-    'httpProbe',
   };
 
   /// `navigate` 动作可打开的内置页面 code。
@@ -4132,90 +4247,6 @@ class PlatformQuotaServer {
       }
     }
     return text;
-  }
-
-  /// 从插件 payload 取 https 网址（`openUrl` / `httpProbe` 用）；取不到返回空。
-  ///
-  /// 与 App 端 `_httpsUrlFromRawPayload` 同口径：只认 https + 有主机名。
-  /// 不同口径的后果是「服务端放行、App 端导入被拒」，用户只看到「导入失败」。
-  static String pluginPayloadHttpsUrl(String payload) {
-    final text = payload.trim();
-    if (text.isEmpty) return '';
-    var candidate = text;
-    if (text.startsWith('{')) {
-      try {
-        final decoded = jsonDecode(text);
-        if (decoded is! Map) return '';
-        candidate = (decoded['url'] ?? decoded['link'] ?? '').toString().trim();
-      } catch (_) {
-        return '';
-      }
-    }
-    final uri = Uri.tryParse(candidate);
-    if (uri == null) return '';
-    if (uri.scheme != 'https') return '';
-    if (uri.host.isEmpty) return '';
-    return candidate;
-  }
-
-  /// 从 payload JSON（或外层条目）取可配置字段。
-  /// 投稿把 configSchema 嵌在 payload 里；快照/分享码则放在插件条目的顶层。
-  static Map<String, dynamic> pluginPayloadSchema(
-    String payload, {
-    Map? outer,
-  }) {
-    try {
-      final decoded = jsonDecode(payload.trim());
-      if (decoded is Map && decoded['configSchema'] is Map) {
-        return Map<String, dynamic>.from(decoded['configSchema'] as Map);
-      }
-    } catch (_) {}
-    final outerSchema = outer?['configSchema'];
-    if (outerSchema is Map) return Map<String, dynamic>.from(outerSchema);
-    return const <String, dynamic>{};
-  }
-
-  /// 用 schema 的 default 把 `{{key}}` 填回去再校验 —— 作者给的默认值
-  /// 必须保证插件装上就能用，不能是个等着用户填的空壳。
-  static String pluginPayloadWithDefaults(
-    String payload,
-    Map<String, dynamic> schema,
-  ) {
-    var result = payload;
-    for (final entry in schema.entries) {
-      final def = entry.value is Map ? (entry.value as Map)['default'] : null;
-      if (def is String && def.isNotEmpty) {
-        result = result.replaceAll('{{${entry.key}}}', def);
-      }
-    }
-    return result;
-  }
-
-  /// 可配置字段契约 —— 与 App 端 pluginConfigSchemaRejectReason 同口径。
-  static String? pluginConfigSchemaRejectReason(Map<String, dynamic> schema) {
-    if (schema.isEmpty) return null;
-    if (schema.length > 8) return '可配置字段最多 8 个';
-    for (final entry in schema.entries) {
-      final key = entry.key;
-      if (!RegExp(r'^[a-zA-Z][a-zA-Z0-9_]{0,23}$').hasMatch(key)) {
-        return '字段名只能用字母/数字/下划线且以字母开头：$key';
-      }
-      final def = entry.value;
-      if (def is! Map) return '字段 $key 的定义必须是对象';
-      final label = def['label'];
-      if (label is! String || label.trim().isEmpty || label.length > 40) {
-        return '字段 $key 需要一个不超过 40 字的 label';
-      }
-      final type = def['type'] ?? 'text';
-      if (type != 'text' && type != 'url') {
-        return '字段 $key 的 type 只支持 text / url';
-      }
-      final fallback = def['default'];
-      if (fallback is! String || fallback.isEmpty || fallback.length > 512) {
-        return '字段 $key 需要一个字符串 default（保证装上就能用）';
-      }
-    }
-    return null;
   }
 
   static const _allowedPluginAreas = {
@@ -4443,25 +4474,14 @@ class PlatformQuotaServer {
       return;
     }
 
-    // 可配置字段：投稿把它嵌在 payload JSON 里，先校验契约再用 default 还原模板。
-    final payloadSource = payloadText.isNotEmpty
-        ? payloadText
-        : (payloadData.isEmpty ? '' : jsonEncode(payloadData));
-    final schema = pluginPayloadSchema(payloadSource);
-    final schemaReject = pluginConfigSchemaRejectReason(schema);
-    if (schemaReject != null) {
-      await jsonResponse(request.response, HttpStatus.badRequest, {
-        'error': {'message': schemaReject},
-      });
-      return;
-    }
-    final effectivePayload = pluginPayloadWithDefaults(payloadSource, schema);
-
     // navigate 的目标必须是真实存在的内置页面。
     // 不校验的后果是「作者填错 → 审核 checklist 全绿 → 用户装完点了没反应」，
     // 而且 App 侧那个静默 return 让排查者以为是 App 坏了。
     if (actionCode == 'navigate') {
-      final routeCode = pluginPayloadRoute(effectivePayload);
+      final routeSource = payloadText.isNotEmpty
+          ? payloadText
+          : (payloadData.isEmpty ? '' : jsonEncode(payloadData));
+      final routeCode = pluginPayloadRoute(routeSource);
       final sortedRoutes = _allowedPluginRoutes.toList()..sort();
       if (routeCode.isEmpty) {
         await jsonResponse(request.response, HttpStatus.badRequest, {
@@ -4478,20 +4498,6 @@ class PlatformQuotaServer {
           'error': {
             'message': 'payload 里的路由码不在白名单：$routeCode',
             'allowed': sortedRoutes,
-          },
-        });
-        return;
-      }
-    }
-
-    // 会真的让用户跳出 App / 对外发请求的动作：payload 必须是 https 网址。
-    // 不校验的话，装上去点一下只会弹「网址无效」—— 等于把作者的错误推给用户。
-    if (actionCode == 'openUrl' || actionCode == 'httpProbe') {
-      if (pluginPayloadHttpsUrl(effectivePayload).isEmpty) {
-        await jsonResponse(request.response, HttpStatus.badRequest, {
-          'error': {
-            'message': '$actionCode 需要一个 https 网址'
-                '（payload 形如 {"url":"https://…"}）',
           },
         });
         return;
@@ -4834,39 +4840,15 @@ class PlatformQuotaServer {
       return;
     }
 
-    // 与表单投稿同口径：可配置字段契约 + 对外请求动作的 https 校验。
-    // 这里读的是 plugin.json / 表单字段的原始值 —— 此处的 payloadData/payloadText
-    // 还没解析出来。
-    final rawPayloadValue = fields['payload'] ?? meta['payload'];
-    final zipPayloadSource = rawPayloadValue is Map
-        ? jsonEncode(rawPayloadValue)
-        : (rawPayloadValue?.toString() ?? '');
-    final zipSchema = pluginPayloadSchema(zipPayloadSource);
-    final zipSchemaReject = pluginConfigSchemaRejectReason(zipSchema);
-    if (zipSchemaReject != null) {
-      await jsonResponse(request.response, HttpStatus.badRequest, {
-        'error': {'message': zipSchemaReject},
-      });
-      return;
-    }
-    final zipEffective = pluginPayloadWithDefaults(zipPayloadSource, zipSchema);
-    if (actionCode == 'openUrl' || actionCode == 'httpProbe') {
-      if (pluginPayloadHttpsUrl(zipEffective).isEmpty) {
-        await jsonResponse(request.response, HttpStatus.badRequest, {
-          'error': {
-            'message': '$actionCode 需要一个 https 网址'
-                '（payload 形如 {"url":"https://…"}）',
-          },
-        });
-        return;
-      }
-    }
-
     // 与表单投稿同口径：navigate 必须指向真实内置页面。
     // 这一条 payload 来自 plugin.json / 表单字段，此处的 payloadData/payloadText
     // 还没解析出来，所以直接读原始值。
     if (actionCode == 'navigate') {
-      final routeCode = pluginPayloadRoute(zipEffective);
+      final rawNavigatePayload = fields['payload'] ?? meta['payload'];
+      final routeSource = rawNavigatePayload is Map
+          ? jsonEncode(rawNavigatePayload)
+          : (rawNavigatePayload?.toString() ?? '');
+      final routeCode = pluginPayloadRoute(routeSource);
       final sortedRoutes = _allowedPluginRoutes.toList()..sort();
       if (routeCode.isEmpty || !_allowedPluginRoutes.contains(routeCode)) {
         await jsonResponse(request.response, HttpStatus.badRequest, {
@@ -5424,7 +5406,7 @@ class PlatformQuotaServer {
       }
     } catch (e) {
       // 分享码丢了不影响主业务，坏文件直接重建（不能让 500 传染到插件市场）。
-      stdout.writeln('[WARN] plugin-shares.json 解析失败，按空表重建：$e');
+      print('[WARN] plugin-shares.json 解析失败，按空表重建：$e');
     }
     return {'shares': <String, dynamic>{}};
   }
@@ -5467,27 +5449,15 @@ class PlatformQuotaServer {
     }
     for (final item in plugins) {
       if (item is! Map) return '插件条目格式不对';
-      final payloadSource = (item['payload'] ?? '').toString();
-      final schema = pluginPayloadSchema(payloadSource, outer: item);
-      final schemaReject = pluginConfigSchemaRejectReason(schema);
-      if (schemaReject != null) return schemaReject;
-      // 用 default 填模板后再校验，跟 App 端「装上就能用」的形态一致。
-      final effectivePayload = pluginPayloadWithDefaults(payloadSource, schema);
       final actionCode = (item['actionCode'] ?? '').toString();
       if (!_allowedPluginActions.contains(actionCode)) {
         return '未知动作 $actionCode';
       }
       if (actionCode == 'navigate') {
-        final routeCode = pluginPayloadRoute(effectivePayload);
+        final routeCode = pluginPayloadRoute((item['payload'] ?? '').toString());
         if (routeCode.isEmpty) return 'navigate 未指定要打开的页面';
         if (!_allowedPluginRoutes.contains(routeCode)) {
           return '目标页面不存在（$routeCode）';
-        }
-      }
-      // 与投稿入口同口径：会对外发请求的动作必须有可用 https 网址。
-      if (actionCode == 'openUrl' || actionCode == 'httpProbe') {
-        if (pluginPayloadHttpsUrl(effectivePayload).isEmpty) {
-          return '$actionCode 需要一个 https 网址';
         }
       }
     }
@@ -7853,6 +7823,61 @@ String quizIdentityKey(
   final normalized = options.map(clean).where((e) => e.isNotEmpty).toList()
     ..sort();
   return '${clean(question)}|${normalized.join('|')}|${clean(correctAnswer)}';
+}
+
+/// 「题干 + 选项集」键，**不含答案**。
+///
+/// ⚠️ 2026-12-02 新增。用途：判断两次投递是不是**同一道题但答案不同**。
+///
+/// 为什么不直接用 [quizIdentityKey]：它把答案也编进指纹，于是
+/// 「同题、答案从 A 改成 B」会算出两个不同的 key，系统认不出这是同一道题，
+/// 结果既不能合并也不能更新 —— 这就是「答错自动学习」学到的答案永远
+/// 写不进服务端的根因。
+///
+/// 🔒 不能反过来把 [quizIdentityKey] 改成不含答案：库里 3616 条存量
+/// identityKey 全部变化，客户端同步游标与去重会全乱。
+String quizStemOptionsKey(String question, List<String> options) {
+  String clean(String text) => text
+      .toLowerCase()
+      .replaceAll(RegExp(r'\s+'), '')
+      .replaceAll(RegExp(r'^[a-dＡ-Ｄ][.．、:：]'), '');
+  final normalized = options.map(clean).where((e) => e.isNotEmpty).toList()
+    ..sort();
+  return '${clean(question)}|${normalized.join('|')}';
+}
+
+/// 答案归一，用于「答案是否真的变了」的比较。
+///
+/// 只做空白/大小写/全角标点归一，**不做语义改写**：
+/// 「20-200元」与「20元以上200元以下」在服务端算不同答案，
+/// 这种跨表述判断交给客户端（它已有区间等价逻辑），
+/// 服务端只负责"字节不同就更新"，避免两边规则打架。
+String _normalizeQuizAnswer(String raw) => raw
+    .trim()
+    .toLowerCase()
+    .replaceAll(RegExp(r'\s+'), '')
+    .replaceAll('．', '.')
+    .replaceAll('：', ':');
+
+/// 新题入库时若没带分类，继承题库里题量最多的那个分类。
+///
+/// ⚠️ 2026-12-02：不补分类会造成「新题隐身」——客户端 `/api/quiz/catalogs`
+/// 按分类枚举，空分类的题**服务端有、客户端永远拉不到**。
+/// 实测 68 条新题因此全部不可见。
+///
+/// 选"最多"而不是写死名字：题库分类会随批次变化，写死会失效。
+String _defaultQuizCategory(StateStore store) {
+  final counts = <String, int>{};
+  for (final q in store.quizQuestions.values) {
+    if (q.status != 'published') continue;
+    final c = q.category.trim();
+    if (c.isEmpty) continue;
+    counts[c] = (counts[c] ?? 0) + 1;
+  }
+  if (counts.isEmpty) return '';
+  final entries = counts.entries.toList()
+    ..sort((a, b) => b.value.compareTo(a.value));
+  return entries.first.key;
 }
 
 enum AccountRole {
