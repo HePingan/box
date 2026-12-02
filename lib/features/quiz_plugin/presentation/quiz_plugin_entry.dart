@@ -57,11 +57,43 @@ class QuizOverlayDecision {
     required this.status,
     this.answerKey,
     this.lowConfidence = false,
+    this.ambiguousCause = QuizAmbiguousCause.none,
+    this.confidence = 0.0,
   });
 
   final String status;
   final String? answerKey;
   final bool lowConfidence;
+
+  /// 待确认的**成因**。UI 据此给出不同文案：
+  ///
+  /// 用户 2026-12-02 反馈：「ai做的题咋也有候选」—— 他只看到「候选 1：A」，
+  /// 不知道这是"题库自相矛盾"还是"AI 自己没把握"，无法判断该不该信。
+  ///
+  /// 两者含义天差地别：
+  ///   · 题库多答案互斥 → 题库本身有问题，需要人看图裁断
+  ///   · AI 置信度不足   → AI 不确定，答案可能是错的（实测有答错案例）
+  ///
+  /// 必须分开讲，否则用户会误以为"AI 给的候选=系统已确认的答案"。
+  final QuizAmbiguousCause ambiguousCause;
+
+  /// AI/引擎自评置信度（0~1）。只在 [QuizAmbiguousCause.lowConfidence] 时有意义。
+  final double confidence;
+}
+
+/// 待确认的成因。
+enum QuizAmbiguousCause {
+  /// 不是待确认状态。
+  none,
+
+  /// 题库里同题有多个互斥答案（`hasCompetingAnswers`）。
+  competingAnswers,
+
+  /// 引擎/AI 自评置信度不足阈值。
+  lowConfidence,
+
+  /// 两者同时成立。
+  both,
 }
 
 /// 答题插件入口
@@ -1165,7 +1197,11 @@ class QuizPluginEntry {
     // 歧义（多个同分候选）与同题干爆炸（标志图题）是两种**不同**的态：
     // 前者端出候选让用户挑，后者任何候选都是随机误导 ⇒ 只提示「对照题图作答」。
     final ambiguousText = ambiguity.status == 'ambiguous'
-        ? ambiguousCandidatesForOverlay(result)
+        ? ambiguousCandidatesForOverlay(
+            result,
+            cause: ambiguity.ambiguousCause,
+            confidence: ambiguity.confidence,
+          )
         : null;
     final imageQuestionText = ambiguity.status == 'imageQuestion'
         ? imageQuestionOverlayBody(result)
@@ -2093,8 +2129,19 @@ class QuizPluginEntry {
   ///
   /// 这里刻意不复用普通答案格式化：普通格式会产生「答案：…」前缀，
   /// 一旦展示在歧义窗口里，用户仍会把第一项误认为系统已确认的答案。
-  static String ambiguousCandidatesForOverlay(QuizResult result) {
-    return _ambiguousCandidatesForOverlay(result);
+  ///
+  /// [cause] 决定抬头文案：题库多答案 vs AI 低置信度必须分开讲
+  /// （用户 2026-12-02 反馈「ai做的题咋也有候选」）。
+  static String ambiguousCandidatesForOverlay(
+    QuizResult result, {
+    QuizAmbiguousCause cause = QuizAmbiguousCause.competingAnswers,
+    double confidence = 0.0,
+  }) {
+    return _ambiguousCandidatesForOverlay(
+      result,
+      cause: cause,
+      confidence: confidence,
+    );
   }
 
   /// 同题干爆炸（标志图题）：对外暴露，供测试与原生浮层复用。
@@ -2137,6 +2184,14 @@ class QuizPluginEntry {
       status: needsConfirmation ? 'ambiguous' : 'hit',
       answerKey: answerKey,
       lowConfidence: lowConfidence,
+      ambiguousCause: !needsConfirmation
+          ? QuizAmbiguousCause.none
+          : (ambiguous && lowConfidence
+              ? QuizAmbiguousCause.both
+              : (ambiguous
+                  ? QuizAmbiguousCause.competingAnswers
+                  : QuizAmbiguousCause.lowConfidence)),
+      confidence: confidence,
     );
   }
 

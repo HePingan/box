@@ -23,7 +23,13 @@ void main() {
 
     final text = QuizPluginEntry.ambiguousCandidatesForOverlay(result);
 
-    expect(text, '请人工确认\n候选 1：十字交叉路口\n候选 2：T形交叉路口');
+    // ⚠️ 2026-12-02 抬头文案改为区分成因（用户反馈「ai做的题咋也有候选」）。
+    // 这个用例的核心意图不变：**候选绝不带「答案：」前缀**、不泄露引擎诊断文案。
+    // 低置信度与题库多答案必须分开讲，所以默认（题库多答案）抬头写"题库"。
+    expect(
+      text,
+      '题库中该题有多个互斥答案，请核对题图\n候选 1：十字交叉路口\n候选 2：T形交叉路口',
+    );
     expect(text, isNot(contains('答案：')));
     expect(text, isNot(contains('题图匹配不足')));
   });

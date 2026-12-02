@@ -128,7 +128,25 @@ String _formatResultForOverlay(QuizResult result) {
 
 /// 歧义结果专用正文。候选是用于人工比对的线索，绝不能带「答案：」前缀，
 /// 也不泄露引擎内部的「题图匹配不足」「候选答案：」诊断文案。
-String _ambiguousCandidatesForOverlay(QuizResult result) {
+/// 待确认候选的正文。
+///
+/// ⚠️ 2026-12-02 用户反馈：「ai做的题咋也有候选」。
+///
+/// 原来无论成因一律输出「请人工确认 / 候选 1：A」，用户**无从判断该不该信**：
+/// 到底是题库自相矛盾，还是 AI 自己没把握？两者处置完全不同。
+///
+/// 实测反例（真机 19:59）：题目「没有道路中心线的**公路**最高车速」，
+/// 选项 A=30 B=20 C=50 D=40，AI 答 **A(30)** 且自评 0.6。
+/// 按《道交法实施条例》45 条，**公路 40 / 城市道路 30** —— AI 把公路看成城市道路，
+/// **答错了**。恰好因为 0.6 < 0.70 被拦下要人确认，才没照错答案作答。
+///
+/// 所以必须在文案里讲清「这是 AI 不确定，答案可能是错的」，
+/// 否则用户会把候选当已确认答案直接采用。
+String _ambiguousCandidatesForOverlay(
+  QuizResult result, {
+  QuizAmbiguousCause cause = QuizAmbiguousCause.competingAnswers,
+  double confidence = 0.0,
+}) {
   final candidates = <String>[];
   final seen = <String>{};
   for (final answer in result.answers) {
@@ -142,8 +160,24 @@ String _ambiguousCandidatesForOverlay(QuizResult result) {
   }
 
   if (candidates.isEmpty) return '请人工确认\n未提取到可核对候选';
+
+  // 成因不同的抬头：让用户一眼知道"该信多少"。
+  final String headline;
+  switch (cause) {
+    case QuizAmbiguousCause.lowConfidence:
+      final pct = (confidence * 100).round();
+      headline = 'AI 不确定（自评 $pct%），请核对题图';
+    case QuizAmbiguousCause.competingAnswers:
+      headline = '题库中该题有多个互斥答案，请核对题图';
+    case QuizAmbiguousCause.both:
+      final pct = (confidence * 100).round();
+      headline = 'AI 不确定（自评 $pct%）且题库多答案，请核对题图';
+    case QuizAmbiguousCause.none:
+      headline = '请人工确认';
+  }
+
   return <String>[
-    '请人工确认',
+    headline,
     for (var i = 0; i < candidates.length; i++) '候选 ${i + 1}：${candidates[i]}',
   ].join('\n');
 }
