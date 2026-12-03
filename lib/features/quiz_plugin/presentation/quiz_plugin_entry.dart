@@ -33,6 +33,7 @@ import '../domain/quiz_answer_readback.dart';
 import '../domain/quiz_learn_recorder.dart';
 import '../domain/quiz_learn_pending_store.dart';
 import 'quiz_question_image_store.dart';
+import 'quiz_question_image_cropper.dart';
 import '../domain/quiz_vision_usage.dart';
 import '../utils/ai_process_bridge.dart';
 
@@ -1405,7 +1406,11 @@ class QuizPluginEntry {
           readback.correctText.trim().isNotEmpty && options.length >= 2;
       if (worthCapturingImage) {
         try {
-          final shot = await captureImageRegionScreenshot();
+          // ⚠️ 2026-12-03 改用 captureQuestionImageForLearning：
+          // 老代码直接调 captureImageRegionScreenshot，它依赖**手动框选的题图区域**，
+          // 没框选就返回 null ⇒ 补图长期静默失败（题库 946 条看图题一直没图）。
+          // 新入口在没框选时自动截识别区域再裁出图块，覆盖率才上得去。
+          final shot = await captureQuestionImageForLearning();
           final bytes = shot?.bytes;
           if (bytes != null && bytes.isNotEmpty) {
             savedImage = await QuizQuestionImageStore.persistBytes(
@@ -2300,6 +2305,81 @@ class QuizPluginEntry {
         'cmd': 'captureImageRegionScreenshot',
         'timeoutMs': captureTimeout.inMilliseconds,
       });
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 补图专用：拿一张「题图」字节，**没框选题图区域时自动从识别区域里裁**。
+  ///
+  /// ## 为什么需要这个入口（2026-12-03）
+  ///
+  /// 题库 3461 条里 946 条看图题没图，全都只能走 AI 读屏（单次 7 秒）。
+  /// 用户方案：读屏时顺手把卷面题图裁下来，随「确认上传」写库。
+  ///
+  /// 但 [captureImageRegionScreenshot] 依赖**手动框选的题图区域**；
+  /// 没框选过就返回 null，补图静默失败 —— 这正是「带题图 86 / 缺 946」
+  /// 长期上不去的原因：绝大多数用户没去设题图区域。
+  ///
+  /// 所以这里做两级：
+  ///   1. 有题图区域 ⇒ 直接用（精度最高，dHash 口径与既有数据一致）；
+  ///   2. 没有 ⇒ 截**识别区域**，交给 [QuizQuestionImageCropper] 自动找图块，
+  ///      再对裁出来的图重算 dHash（必须重算：裁完的像素和整块不同）。
+  ///
+  /// ⚠️ 自动裁剪的结果只当**候选**：`QuizQuestionImageStore.persistBytes`
+  /// 落盘后，只有在用户点「确认上传」时才随条目入库，且界面会显示该图。
+  /// 绝不静默写库。
+  static Future<({String? dHash, List<int>? bytes})?>
+      captureQuestionImageForLearning() async {
+    // ── 1) 优先：已框选的题图区域 ──
+    final framed = await captureImageRegionScreenshot();
+    final framedBytes = framed?.bytes;
+    if (framedBytes != null && framedBytes.isNotEmpty) return framed;
+
+    // ── 2) 兜底：截识别区域，自动裁 ──
+    final regionShot = await _captureOcrRegionShot();
+    final regionBytes = regionShot?.bytes;
+    if (regionBytes == null || regionBytes.isEmpty) return null;
+    try {
+      final cropped = await QuizQuestionImageCropper.cropLargestBlock(
+        Uint8List.fromList(regionBytes),
+      );
+      if (cropped == null || cropped.isEmpty) return null;
+      // 裁完必须重算 dHash —— 像素变了，原整块的 hash 对不上
+      final dHash = await QuizQuestionImageStore.computeDHash(cropped);
+      QuizDiag.log(
+        QuizDiagStage.result,
+        '补图：识别区域内自动裁出题图',
+        fields: {
+          'inBytes': regionBytes.length,
+          'outBytes': cropped.length,
+          'dHash': dHash,
+        },
+      );
+      return (dHash: dHash, bytes: cropped);
+    } catch (e) {
+      QuizDiag.warn(
+        QuizDiagStage.result,
+        '补图：自动裁剪失败',
+        fields: {'err': e.toString().split('\n').first},
+      );
+      return null;
+    }
+  }
+
+  /// 截「识别区域」（OCR 区域）整块，仅供自动裁剪使用。
+  static Future<({String? dHash, List<int>? bytes})?>
+      _captureOcrRegionShot() async {
+    final requestId = _coordinator.begin();
+    try {
+      final raw = await _channel
+          .invokeMethod('captureRegionScreenshot', {'requestId': requestId})
+          .timeout(captureTimeout);
+      if (raw == null || raw is! Map) return null;
+      final dHash = (raw['dHash'] as String?)?.trim().toLowerCase();
+      return (dHash: dHash, bytes: _bytesFromChannelArgs(raw));
+    } on TimeoutException catch (_) {
       return null;
     } catch (_) {
       return null;
