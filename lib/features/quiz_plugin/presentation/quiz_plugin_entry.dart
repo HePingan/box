@@ -286,6 +286,20 @@ class QuizPluginEntry {
   /// 绝不自动调用它。
   ///
   /// 返回 true = 推送成功（服务端已收）。
+  ///
+  /// ⚠️ 2026-12-03 真机事故：**上传路径不能只是"按 id 取出来就推"**。
+  ///
+  /// 时间线（实测）：
+  ///   · 12:15 我修正了服务端 70 条裸字母答案（C → 最高速度 等）；
+  ///   · 12:47:48 用户点「确认上传」⇒ `q_qjYBmmPFclVg` 又被写回 `C`；
+  ///   · 12:48:08 同样的 `q_HFH_wZerVctG` 被写回 `D`。
+  ///
+  /// 原因：手机本地 `QuizLearnPendingStore` 里攒的是**旧版本学到的脏数据**
+  /// （字母形态答案，448 之前入库的），`_pushOne` → 本函数**只按 id 找条目
+  /// 就直接推**，没有任何答案形态校验 ⇒ 一按就污染服务端，把修正覆盖掉。
+  ///
+  /// 防线：推送前做本地校验，裸字母一律拒推（返回 false，界面提示"稍后重试"，
+  /// 用户可自行「丢弃」）。宁可少推一条，也不能让脏数据回灌。
   static Future<bool> pushLearnedItem(String questionId) async {
     try {
       final all = await QuizBankStorage.loadAll();
@@ -300,8 +314,58 @@ class QuizPluginEntry {
         // 题可能已被删除/合并
         return false;
       }
+      // ---------- 推送前形态校验 ----------
+      // 答案必须能对上卷面选项正文；裸字母（只采到徽标、没采到文字）拒推。
+      final opts = item.options
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      final resolved =
+          QuizLearnRecorder.resolveAnswerText(item.correctAnswer, opts);
+      if (opts.length < 2 || resolved.isEmpty) {
+        QuizDiag.log(
+          QuizDiagStage.result,
+          '学习结果拒绝推送：答案形态异常',
+          fields: {
+            'qid': questionId,
+            'ansLen': item.correctAnswer.length,
+            'opts': opts.length,
+            // 不打印答案原文（可能很长），只给形态与长度
+            'reason': opts.length < 2 ? '选项不足' : '答案无法映射到选项正文',
+          },
+          level: LogLevel.warn,
+        );
+        return false;
+      }
       final coordinator = QuizCloudPushCoordinator();
-      final result = await coordinator.pushItems([item]);
+      // 推规范化后的条目：correctAnswer 用映射结果，避免"D"这类裸字母外泄。
+      // ⚠️ QuizBankItem 没有 copyWith，只能显式重建（字段多但不漏，构造器全 required 的只有 5 个）。
+      final toPush = resolved == item.correctAnswer
+          ? item
+          : QuizBankItem(
+              id: item.id,
+              question: item.question,
+              type: item.type,
+              options: item.options,
+              correctAnswer: resolved,
+              analysis: item.analysis,
+              source: item.source,
+              createdAt: item.createdAt,
+              imageUrl: item.imageUrl,
+              imageSha256: item.imageSha256,
+              imagePerceptualHash: item.imagePerceptualHash,
+              imageRegionHash: item.imageRegionHash,
+              imageVisualFingerprint: item.imageVisualFingerprint,
+              imageEmbedding: item.imageEmbedding,
+              category: item.category,
+              origin: item.origin,
+              syncStatus: item.syncStatus,
+              lastSubmitAt: item.lastSubmitAt,
+              lastSubmitError: item.lastSubmitError,
+              remoteSubmissionId: item.remoteSubmissionId,
+              isNewRule: item.isNewRule,
+            );
+      final result = await coordinator.pushItems([toPush]);
       // 任何一类"服务端已收"都算成功（含 merged = 云端已有同题）
       return result.submitted + result.pending + result.merged > 0;
     } catch (e) {
