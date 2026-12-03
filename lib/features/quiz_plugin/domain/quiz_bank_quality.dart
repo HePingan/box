@@ -220,6 +220,28 @@ class QuizBankQualitySummary {
 /// 只认「选项集也逐字相同」的情况。选项不同的同题干题（那 76 组 / 530 题）
 /// 能凭选项区分，**不能**被误判成看图题 —— 否则会白白把正常题推给 AI，
 /// 既慢又费额度。
+///
+/// ## ⚠️ 2026-12-03 修正：上面这条边界漏了 360 条题
+///
+/// 真机+全库实测（3461 条 published）：
+///   · 缺图题 895 条；同题干且答案互斥的 37 组 / 376 条；
+///   · 现护栏（题干+选项集都相同）只覆盖 8 组 / **16 条**；
+///   · **漏掉 29 组 / 360 条**。
+///
+/// 漏因：`_keyOf` 把「题干+选项集」当分组键。而「这个标志是何含义？」
+/// 下面挂着 **234 条题、215 种答案、221 种选项组合** ——
+/// 每组按「题干+选项」划分就只有 1 条，`group.length < 2` 直接跳过，
+/// 护栏永不触发 ⇒ 引擎照常按文字匹配，从 215 种答案里蒙一个。
+///
+/// 上面"选项不同能凭选项区分"的假设在这里**不成立**：
+/// 题干本身无区分度时，选项不同恰恰说明它们是**不同的题**（不同的标志），
+/// 不是"同一道题的多种选项排布"。文字层面无法确定考的是哪一个。
+///
+/// 正确判据：**题干本身是否具备区分度**。
+///   · 题干是「这个标志是何含义」这类纯指代、无实义 → 无区分度 → 必须看图；
+///   · 题干是「驾驶机动车在高速公路上倒车，一次记几分」→ 有实义 → 不必看图。
+/// 用 [quizStemNeedsImage]（已存在于 quiz_item_issues.dart，判据经实测校准）
+/// 做这个区分，比"选项集是否逐字相同"可靠得多。
 class QuizVisualOnlyStems {
   QuizVisualOnlyStems._(this._stems);
 
@@ -232,6 +254,8 @@ class QuizVisualOnlyStems {
       (byKey[QuizBankQualitySummary._keyOf(item)] ??= []).add(item);
     }
     final stems = <String>{};
+
+    // ---- 路径 1：题干+选项集相同、答案互斥、全无图（原逻辑，保留） ----
     for (final group in byKey.values) {
       if (group.length < 2) continue;
       if (group.map((e) => e.correctAnswer.trim()).toSet().length <= 1) {
@@ -245,7 +269,75 @@ class QuizVisualOnlyStems {
       if (anyImage) continue;
       stems.add(QuizBankQualitySummary._norm(group.first.question));
     }
+
+    // ---- 路径 2（2026-12-03 新增）：题干无区分度 + 无图 ----
+    //
+    // 覆盖路径 1 漏掉的 360 条（「这个标志是何含义」这类）。
+    //
+    // ⚠️ 判据必须比 quizStemNeedsImage 更严 —— 第一版直接用它在回归里挂了 4 条：
+    //   · quiz_highway_speed_image_missing_test：
+    //     「在图中高速公路行驶，车速不得高于（ ）。」选项 [100,110,120,90]
+    //     **选项本身就能唯一决胜**，不该推给 AI；
+    //   · quiz_schoolbus_enum_align_probe_test、quiz_stem_explosion_guard_test、
+    //     quiz_tied_answers_rejection_test 同为"护栏不得误伤"。
+    //
+    // 分界线在哪：'图中/如图' 只是**情境限定词**（"在图中高速公路行驶"仍有实义），
+    // 而 '这个标志是何含义/这是什么踏板' 是**纯指代**，题干对题目内容零信息。
+    // 只有后者才非看图不可。
+    //
+    // 故此处不用 quizStemNeedsImage，改用 [_isPureReferentialStem]：
+    // 剥掉图形指代词与虚词后，剩下的实义字数是否少到无法答题。
+    for (final item in items) {
+      if ((item.imageUrl ?? '').trim().isNotEmpty) continue;
+      if ((item.imagePerceptualHash ?? '').trim().isNotEmpty) continue;
+      if ((item.imageRegionHash ?? '').trim().isNotEmpty) continue;
+      if (!_isPureReferentialStem(item.question)) continue;
+      stems.add(QuizBankQualitySummary._norm(item.question));
+    }
+
     return QuizVisualOnlyStems._(stems);
+  }
+
+  /// 题干是否**纯指代**（除图形指代词外几乎无实义）⇒ 非看图不可。
+  ///
+  /// 与 `quizStemNeedsImage`（quiz_item_issues.dart）的区别：
+  /// 那个是给**问题筛查**打标签用的，口径偏宽（含 '图中/如图' 情境词），
+  /// 适合提示用户"这题最好补图"；但不能直接拿来当"禁止本地作答"的判据 ——
+  /// 「在图中高速公路行驶，车速不得高于」这种题选项足以决胜，推给 AI 纯属浪费。
+  ///
+  /// 判据（双向都在实测数据上校准过）：
+  ///   1. 必须命中图形指代词（否则是纯文字题，直接放行）；
+  ///   2. 剥掉指代词、标点、疑问词后，实义片段长度 < 6 字 ⇒ 纯指代。
+  ///
+  /// 举例：
+  ///   · 「这个标志是何含义？」       → 剩 ""       ⇒ 纯指代 ✅
+  ///   · 「这是什么踏板？」           → 剩 "踏板"   ⇒ 纯指代 ✅
+  ///   · 「图中交通标志是指（ ）。」  → 剩 "交通"   ⇒ 纯指代 ✅
+  ///   · 「在图中高速公路行驶，车速不得高于（ ）。」
+  ///                                  → 剩 "在高速公路行驶车速不得高于" ⇒ 有实义 ❌
+  ///   · 「驾驶电动汽车，图中指示灯亮起表示（ ）。」
+  ///                                  → 剩 "驾驶电动汽车指示灯亮起表示" ⇒ 有实义，但
+  ///     该题实测 8 条答案互斥且无图 ⇒ 由路径 1 的"同题干+同选项"兜住
+  static bool _isPureReferentialStem(String question) {
+    final t = question.trim();
+    if (t.isEmpty) return false;
+    // 1) 必须先有图形指代，否则是纯文字题
+    final ref = RegExp(
+      r'图中|如图|下图|这个标志|那个标志|该标志|此标志|这属于哪?一?[种类]'
+      r'|红圈内|蓝圈内|圆圈内'
+      r'|这是什么(交通)?(标志|标线|仪表|装置|操纵装置|踏板|信号灯|指示灯|开关|手势)'
+      r'|这个(仪表|操纵装置|踏板|标志|标线|信号灯|指示灯|装置|开关|手势)'
+      r'|标志.{0,4}(含义|表示)|标志是什么含义',
+    );
+    if (!ref.hasMatch(t)) return false;
+
+    // 2) 剥掉指代词/标点/疑问虚词，看还剩多少实义
+    final stripped = t
+        .replaceAll(ref, '')
+        .replaceAll(RegExp(r'[（）()？?、，,。.：:；;·\s]'), '')
+        .replaceAll(RegExp(r'^(是|指|为|表示|含义|什么|哪种|哪个|哪一个|这|那)+'), '')
+        .replaceAll(RegExp(r'(是|指|为|表示|什么|含义|吗|呢|的)+$'), '');
+    return stripped.length < 6;
   }
 
   final Set<String> _stems;
