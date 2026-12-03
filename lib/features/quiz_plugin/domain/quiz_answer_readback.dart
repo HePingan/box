@@ -104,9 +104,33 @@ class QuizAnswerReadbackParser {
   static final _verdictWrong =
       RegExp(r'回答错误|回答不正确|答错|答案错误|答案不正确|×|✘|✗');
 
-  /// 「答案：xxx」行（和 ocr_quiz_parser 的 `_answerLine` 口径一致）。
+  /// 「答案：xxx」/「答案 B 您选」行。
+  ///
+  /// ⚠️ 2026-12-03 真机修正：原正则 `答案[:：]内容` 要求**必须有冒号**。
+  /// 但真机卷面（用户 20:00 截图）底部是「**答案 B 您选**」——
+  /// 「答案」与「B」之间没有冒号，后面还跟着「您选」。
+  /// 结果这一行整个被漏掉，日志 `answer=(空)`，学习链路判不出答案直接跳过，
+  /// 补图/收纳新题全都被连累。
+  ///
+  /// 新口径：
+  ///   · 冒号可有可无（`[:：]?`）；
+  ///   · 「答案」后可以是字母（B）或正文；
+  ///   · 结尾的「您选/已选/我选」等**作答标记**要剥掉，它不属于答案正文。
   static final _answerLine = RegExp(
-    r'^\s*(?:答案|正确答案|参考答案)\s*[:：]?\s*(.+)$',
+    r'^\s*(?:正确答案|参考答案|答案)\s*[:：]?\s*(.+)$',
+  );
+
+  /// 答案行尾部的作答标记（「B 您选」「您选择 B」这类，不属于答案内容）。
+  ///
+  /// ⚠️ 2026-12-03：这个正则连改两版才对，两次都栽在"看起来能用"上：
+  ///   · 第一版每段都写成可选 `(?:您|你|我)?(?:选择|已选|...)?`，
+  ///     正则可以匹配**空串** ⇒ `replaceAll` 等于没动（真机真读出「B 您选」）；
+  ///   · 第二版要求必须命中实词，但词表里只有「选择/已选/选了/作答」，
+  ///     而真机是「您**选**」—— 单个"选"字不在表里 ⇒ 仍匹配失败。
+  /// 现在把"选"补进词表，且长词排前面避免被短词截断。
+  static final _choiceMarkerTail = RegExp(
+    r'\s*(?:您|你|我)\s*(?:选择|已选择|已选|选了|选的|作答|选|答)\s*[:：]?\s*$'
+    r'|\s*(?:已选择|已选|选了|作答)\s*[:：]?\s*$',
   );
 
   /// 「答案：20元以上200元以下 解析：…」拆出答案正文。
@@ -128,9 +152,15 @@ class QuizAnswerReadbackParser {
     for (final line in rawText.split('\n')) {
       final m = _answerLine.firstMatch(line.trim());
       if (m != null) {
-        final v = m.group(1)!.trim();
+        var v = m.group(1)!.trim();
         // 去掉行尾的解析部分
-        correctText = v.split(_analysisSplit).first.trim();
+        v = v.split(_analysisSplit).first.trim();
+        // ⚠️ 2026-12-03：剥掉尾部作答标记。
+        // 真机「答案 B 您选」直接捕获成「B 您选」，若不剥，
+        // `_extractAnswerLetter` 的 `^([A-Ha-h])(?![A-Za-z])` 虽然仍能取到 B，
+        // 但 `resolveAnswerText` 会拿到「B 您选」这种脏串，映射不干净。
+        v = v.replaceAll(_choiceMarkerTail, '').trim();
+        correctText = v;
         if (correctText.isNotEmpty) break;
       }
     }

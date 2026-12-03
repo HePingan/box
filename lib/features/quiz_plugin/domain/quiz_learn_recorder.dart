@@ -171,8 +171,9 @@ class QuizLearnRecorder {
   ///
   /// [readback] 提供「正确答案」；[verdict] 决定是否允许入库：
   ///   · `wrong`  → 用户答错，正是要记的场景
-  ///   · `correct`/`unknown` → 由 [allowWhenNotWrong] 决定
-  ///     （用户要求"看到正确答案就入库"也支持，但调用方要显式打开）
+  ///   · `correct` → 默认不入库；但开了 [allowWhenNotWrong] 时**只收新题**
+  ///     （见下方 2026-12-03 补丁）
+  ///   · `unknown` → 由 [allowWhenNotWrong] 决定（"看到正确答案就入库"）
   ///
   /// 返回 [QuizLearnOutcome]，调用方据此决定是否进确认队列。
   static Future<QuizLearnOutcome> record({
@@ -198,11 +199,70 @@ class QuizLearnRecorder {
       );
     }
     if (rawAnswer.isEmpty) {
-      return const QuizLearnOutcome(
-        kind: QuizLearnKind.skipped,
-        reason: '没读到「答案：」行，无法确定正确答案，不入库',
+      // ⚠️ 2026-12-03：答对且「没读到答案栏」时，卷面上的「您选了 X」本身就是答案。
+      //
+      // 真机卷面（用户 2026-12-03 20:00 截图）底部是「答案 B 您选」——
+      // 「答案」与「B」之间**没有冒号**，而且后面还跟着「您选」。
+      // 原来 `_answerLine` 要求 `答案[:：]内容`，于是这一行整个被漏掉，
+      // 日志里 `answer=(空)`，学习链路判不出答案直接跳过。
+      //
+      // 兜底：判对错已成立（isKnown）且读到「您选了哪个」时，用所选那个。
+      // 只在 **correct** 时兜底 —— 答错时「您选的」恰恰是错的，绝不能用。
+      final byChoice = readback.verdict == QuizAnswerVerdict.correct
+          ? readback.chosenText.trim()
+          : '';
+      if (byChoice.isEmpty) {
+        return const QuizLearnOutcome(
+          kind: QuizLearnKind.skipped,
+          reason: '没读到「答案：」行，无法确定正确答案，不入库',
+        );
+      }
+      // 用所选正文继续后续流程（下面 resolveAnswerText 会再校验它是不是选项之一）
+      return _recordCore(
+        stem: stem,
+        options: options,
+        rawAnswer: byChoice,
+        readback: readback,
+        questionType: questionType,
+        allowWhenNotWrong: allowWhenNotWrong,
+        imagePath: imagePath,
+        imageSha256: imageSha256,
+        imagePerceptualHash: imagePerceptualHash,
+        imageRegionHash: imageRegionHash,
+        analysis: analysis,
+        source: source,
       );
     }
+    return _recordCore(
+      stem: stem,
+      options: options,
+      rawAnswer: rawAnswer,
+      readback: readback,
+      questionType: questionType,
+      allowWhenNotWrong: allowWhenNotWrong,
+      imagePath: imagePath,
+      imageSha256: imageSha256,
+      imagePerceptualHash: imagePerceptualHash,
+      imageRegionHash: imageRegionHash,
+      analysis: analysis,
+      source: source,
+    );
+  }
+
+  static Future<QuizLearnOutcome> _recordCore({
+    required String stem,
+    required List<String> options,
+    required String rawAnswer,
+    required QuizAnswerReadback readback,
+    required String questionType,
+    required bool allowWhenNotWrong,
+    String? imagePath,
+    String? imageSha256,
+    String? imagePerceptualHash,
+    String? imageRegionHash,
+    required String analysis,
+    required String source,
+  }) async {
     // 选项不足 2 项：选择题无法定位答案，判断题必须有 2 项
     final opts = options.map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
     if (opts.length < 2) {
@@ -299,6 +359,30 @@ class QuizLearnRecorder {
 
     // ---------- 已有同题 ----------
     final existing = same.first;
+
+    // ⚠️ 2026-12-03 新增：**答对 + 题库已有此题 ⇒ 直接跳过，不进待确认队列**。
+    //
+    // 用户 2026-12-03 20:00 反馈：「像这种就算做对了，但是是新题也会自动录入题库吗？」
+    // 并确认要「答对时只在题库确实没有这题时才入待确认队列」。
+    //
+    // 设计理由：
+    //   ① 答对的信号本来比答错弱 —— 正确答案只能靠"您选的就是对的"反推，
+    //      一旦手滑点错或页面延迟，就会把错答案当正确答案写进去；
+    //   ② 题库已有同题时，这次"学习"没有任何新增信息，只会让待确认列表
+    //      堆满已经会的题，用户每次都得清一遍。
+    //
+    // 所以：答对场景的价值**只在于补题库缺口**（新题），不在于"再确认一遍已知题"。
+    // 答错场景不受影响 —— 那时 LearNKind.answerUpdated 是真正有价值的信号
+    // （题库答案错了需要改），仍照常进队列。
+    if (!readback.isWrong) {
+      return QuizLearnOutcome(
+        kind: QuizLearnKind.alreadyKnown,
+        reason: '答对且题库已有此题，不重复收录（答对只补新题）',
+        item: existing,
+        previousAnswer: existing.correctAnswer,
+      );
+    }
+
     final oldNorm =
         QuizBankTextNormalizer.normalizeOption(existing.correctAnswer);
     final newNorm = QuizBankTextNormalizer.normalizeOption(matchedOption);
