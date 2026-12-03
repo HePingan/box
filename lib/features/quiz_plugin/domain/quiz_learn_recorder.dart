@@ -96,12 +96,31 @@ class QuizLearnRecorder {
   ///
   /// 映射规则：纯字母（A-H，可带 `A.`/`A、`/`A：` 前缀）→ 取对应位置选项正文。
   /// 映射不到（越界/空选项）就返回空串，由调用方按"不入库"处理，**不猜**。
+  ///
+  /// ⚠️ 2026-12-03 真机缺陷（用户截图）：待确认卡片显示 `答案：『D』 → 『D』`，
+  /// 也就是**入库的"正文"仍是一个字母**。调用方以为映射成功了，
+  /// 但题库里存的是脏数据 —— 下次读题永远对不上。
+  ///
+  /// 根因：本函数只保证"返回了某个选项"，**没保证那个选项是正文**。
+  /// 有两条路径会漏：
+  ///   ① `options[i]` 本身就是 `"D"`（题图题/选项渲染成图形的 App，
+  ///      无障碍只采到字母徽标、采不到选项文字）；
+  ///   ② 选项只有 1 项且恰好等于答案字母时，第 103 行的 `_sameOption` 直接命中。
+  ///
+  /// 现在统一在出口把关：**结果若仍是纯字母，一律返回空串**（=不入库）。
+  /// 宁可少量题目不入库，也不能往题库里灌"答案是 D"这种脏数据。
+  static final _pureLetter = RegExp(r'^[A-Ha-h]\s*[.．、:：)）]?\s*$');
+
   static String resolveAnswerText(String raw, List<String> options) {
     final v = raw.trim();
     if (v.isEmpty) return '';
     // 已经是正文且能对上选项 → 直接用（文本形态答案走这里）
     for (final o in options) {
-      if (o.trim().isNotEmpty && _sameOption(o, v)) return o.trim();
+      if (o.trim().isNotEmpty && _sameOption(o, v)) {
+        final hit = o.trim();
+        // 选项自己就是字母（没采到正文）→ 不算映射成功
+        return _pureLetter.hasMatch(hit) ? '' : hit;
+      }
     }
     // 字母形态 → 映射到选项正文
     final m = RegExp(r'^([A-Ha-h])\s*[.．、:：)）]?\s*$').firstMatch(v) ??
@@ -110,7 +129,10 @@ class QuizLearnRecorder {
       final idx = m.group(1)!.toUpperCase().codeUnitAt(0) - 65;
       if (idx >= 0 && idx < options.length) {
         final opt = options[idx].trim();
-        if (opt.isNotEmpty) return opt;
+        if (opt.isEmpty) return '';
+        // ⚠️ 关键防线：选项正文还是字母 ⇒ 说明只采到徽标、没采到文字。
+        // 此时返回 opt 会让调用方以为成功，把 "D" 当正文写进题库。
+        return _pureLetter.hasMatch(opt) ? '' : opt;
       }
     }
     return '';

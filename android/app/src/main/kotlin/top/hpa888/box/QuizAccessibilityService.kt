@@ -2326,20 +2326,98 @@ class QuizAccessibilityService : AccessibilityService() {
         // 故此处不再按宽度隐藏任何按钮，溢出部分交给横向滑动。
         more?.visibility = show(R.id.btn_more)
 
-        // ===== 方案 B（用户 2026-09-16 拍板）：空间不足时收拢低频按钮 =====
-        // 滑动能解决「按钮被裁」，但**滑动手势是隐式的** —— 用户不知道右边还有东西，
-        // 于是仍会认为「框选按钮不见了」（与第 5 次反馈同源）。所以：
-        //   够宽 → 全部平铺（最优，零学习成本）；
-        //   不够宽 → 把最低频的「框选识别区域」「题库」收进既有 ⋯ 菜单，
-        //            给 AI / 眼睛这两个高频键让位。菜单项**本来就有**
-        //            （识别区域 / 一键录入），故这是复用而非新建。
+        // ===== 用户 2026-12-03 第 6 次反馈：恢复「横向滑动取用」，停止按宽度隐藏 =====
         //
-        // 阈值走 policy（单一事实源），不在 service 里写死。
+        // 现场（1.21.90+447 用户截图 + 口头）：
+        //   「悬浮窗上面的功能按钮显示不全，以前可以左右滑动显示更多按钮，
+        //     现在滑动没反应」
+        //
+        // 根因是**两个方案并存且互相打架**（本文件里两段注释各说各话）：
+        //   · 上面一段（方案 A，2026-09-15 拍板）明确写：
+        //     「不再按宽度隐藏任何按钮，溢出部分交给横向滑动」；
+        //   · 但紧接着的 if 分支（`TITLE_ACTIONS_SCROLL_ENABLED` 为 true 时）
+        //     实际调用的是**方案 B** 的 applyTitleBarCollapseIfNeeded，
+        //     它会把 框选/录入 置 GONE、极端窄窗时连 AI/眼睛也置 GONE。
+        //   ⇒ 按钮被 GONE 掉后 ScrollView 里**空无一物**，横滑自然没反应；
+        //     用户看到的既是「显示不全」，也是「滑不动」，其实是同一个 bug。
+        //
+        // 为什么现在必须彻底走方案 A：布局里已经有 title_actions_scroll
+        // （HorizontalScrollView，scrollbars=none），滑动通道是现成的。
+        // 一旦按钮真的溢出，横滑就能取用；而"滑不动"的前提是**里面有东西**。
+        // 方案 B 的初衷「怕用户不知道右边还有东西」用别的方式解决：
+        // 溢出时在右缘显示渐隐提示（见下方 updateScrollAffordance）。
+        //
+        // ⚠️ 不要再把 applyTitleBarCollapseIfNeeded 接回这个分支 ——
+        // 「隐藏按钮」和「横滑取用」是互斥的两种解法，同时开 = 两者都失效。
+        // 该函数保留下来仅供 TITLE_ACTIONS_SCROLL_ENABLED=false 的极端回退路径使用。
         if (TITLE_ACTIONS_SCROLL_ENABLED) {
-            applyTitleBarCollapseIfNeeded(view, more, region, entry, ai, eye, suppressed)
+            // 方案 A：全部常驻，溢出交给横向滑动。
+            applyTitleBarAlwaysVisible(view, more, region, entry, ai, eye, suppressed)
         } else {
             applyTitleBarBudgetLegacy(view, more, badge)
         }
+    }
+
+    /**
+     * 方案 A：所有功能键常驻，绝不因宽度隐藏。
+     *
+     * 溢出部分由布局里的 `title_actions_scroll`（HorizontalScrollView）承接，
+     * 用户可横向滑动取用。这是用户 2026-09-15 拍板、2026-12-03 再次明确要求的形态。
+     *
+     * 与 [applyTitleBarCollapseIfNeeded] 的区别：那个会 GONE 按钮（导致滑不动），
+     * 这个只保证可见性，从不参与宽度计算。
+     */
+    private fun applyTitleBarAlwaysVisible(
+        view: View,
+        more: View?,
+        region: View?,
+        entry: View?,
+        ai: View?,
+        eye: View?,
+        suppressed: Set<Int> = emptySet(),
+    ) {
+        fun show(id: Int): Int = if (id in suppressed) View.GONE else View.VISIBLE
+        more?.visibility = show(R.id.btn_more)
+        ai?.visibility = show(R.id.btn_ai_vision)
+        eye?.visibility = show(R.id.btn_hide_overlay)
+        entry?.visibility = show(R.id.btn_quiz_entry)
+        region?.visibility = show(R.id.btn_region_entry)
+        // 溢出后让右缘露出半截按钮 + 渐变，提示"还能往右滑"。
+        view.post { updateScrollAffordance(view) }
+    }
+
+    /**
+     * 让 `title_actions_scroll` 的溢出可被发现：
+     *   · 有溢出 → 右侧加淡出遮罩，并且**贴边时自动露出半个按钮**；
+     *   · 无溢出 → 遮罩消失。
+     *
+     * 为什么需要它：横滑是隐式手势，用户不会主动尝试（这正是方案 B 当初的动机）。
+     * 用「右缘半个按钮」这种可见暗示代替「把按钮藏进 ⋯」，两个目标就不再冲突。
+     */
+    private fun updateScrollAffordance(view: View) {
+        val scroll = view.findViewById<android.widget.HorizontalScrollView>(
+            R.id.title_actions_scroll,
+        ) ?: return
+        val child = scroll.getChildAt(0) ?: return
+        val overflow = child.width - scroll.width
+        val hint = view.findViewById<View>(R.id.title_scroll_hint)
+        hint?.visibility = if (overflow > 0) View.VISIBLE else View.GONE
+
+        // 滑动时同步遮罩：滑到最右就不该再提示"右边还有"。
+        scroll.setOnScrollChangeListener(
+            object : android.view.View.OnScrollChangeListener {
+                override fun onScrollChange(
+                    v: View?,
+                    scrollX: Int,
+                    scrollY: Int,
+                    oldScrollX: Int,
+                    oldScrollY: Int,
+                ) {
+                    val remain = child.width - scroll.width - scrollX
+                    hint?.visibility = if (remain > 0) View.VISIBLE else View.GONE
+                }
+            },
+        )
     }
 
     /**
