@@ -58,6 +58,15 @@ class QuizAccessibilityService : AccessibilityService() {
         private const val CHANNEL = "top.hpa888.box/quiz_plugin"
         private const val TAG = "QuizAccessibility"
         private const val PREFS_NAME = "quiz_plugin_prefs"
+
+        /**
+         * 截图前隐藏浮层后的「恢复」兜底时限。
+         *
+         * takeScreenshot 正常 200~800ms 返回；若回调彻底丢了（原生偶发），
+         * 浮层必须自己回来，否则用户会觉得"浮窗消失了、插件挂了"。
+         * 3.5s 足够覆盖慢机，又不会让用户盯着空屏太久。
+         */
+        private const val CAPTURE_RESTORE_GUARD_MS = 3500L
         private const val KEY_REGION = "quiz_region"
         /** 题图区域：仅框住题图本身，用于 dHash 消歧，与 OCR 区域独立。 */
         private const val KEY_IMAGE_REGION = "quiz_image_region"
@@ -5189,6 +5198,19 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
     /**
      * 截屏并裁剪到识别区域，PNG 编码后回调返回字节。
      * 需要 API 30+（takeScreenshot）；低版本或失败回调 null。
+     *
+     * ⚠️ 2026-12-03 真机根因修复：截图前必须先把悬浮窗设为 INVISIBLE。
+     *
+     * `takeScreenshot(DEFAULT_DISPLAY)` 截的是**整屏合成结果**，包括我们
+     * 自己的无障碍悬浮窗。而真机上浮层正好压在卷面底部「答案 A / 回答正确」
+     * 那一栏（用户 20:31 截图可见），于是：
+     *
+     *   答案区像素被浮层覆盖 → OCR `answer=(空)` → verdict=unknown
+     *   → 学习链路判不出答案直接跳过 → 新题一条都不进待确认
+     *   （用户原话：「答了很多新题了，为啥子还是两道」）
+     *
+     * 顺序必须严格是「隐藏 → 发起截图 → 回调里恢复」：
+     * takeScreenshot 是异步的，提前恢复等于没隐藏。
      */
     fun captureRegionScreenshot(callback: (ByteArray?) -> Unit) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
@@ -5196,29 +5218,73 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
             return
         }
         screenRegion = screenRegion ?: loadRegion()
-        try {
-            takeScreenshot(
-                android.view.Display.DEFAULT_DISPLAY,
-                { it.run() },
-                object : AccessibilityService.TakeScreenshotCallback {
-                    override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
-                        val bytes = runCatching { encodeCroppedPng(screenshot) }.getOrNull()
-                        try {
-                            screenshot.hardwareBuffer.close()
-                        } catch (_: Throwable) {}
-                        lastScreenshotBytes = bytes
-                        callback(bytes)
-                    }
+        withOverlayHiddenForCapture { done ->
+            try {
+                takeScreenshot(
+                    android.view.Display.DEFAULT_DISPLAY,
+                    { it.run() },
+                    object : AccessibilityService.TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
+                            val bytes = runCatching { encodeCroppedPng(screenshot) }.getOrNull()
+                            try {
+                                screenshot.hardwareBuffer.close()
+                            } catch (_: Throwable) {}
+                            lastScreenshotBytes = bytes
+                            done()
+                            callback(bytes)
+                        }
 
-                    override fun onFailure(errorCode: Int) {
-                        Log.w(TAG, "takeScreenshot failed code=$errorCode")
-                        callback(null)
+                        override fun onFailure(errorCode: Int) {
+                            Log.w(TAG, "takeScreenshot failed code=$errorCode")
+                            done()
+                            callback(null)
+                        }
+                    }
+                )
+            } catch (e: Throwable) {
+                Log.w(TAG, "takeScreenshot exception", e)
+                done()
+                callback(null)
+            }
+        }
+    }
+
+    /**
+     * 在「悬浮窗暂时隐藏」的前提下执行一次截图（含异常与超时兜底）。
+     *
+     * ⚠️ 2026-12-03：浮层若不隐藏，会挡住卷面底部的「答案」行，
+     * 导致 OCR 读不到答案、新题无法入库。详见 [captureRegionScreenshot] 的说明。
+     *
+     * [done] 必须且只能调用一次 —— 恢复浮层可见性。三条路径都覆盖了：
+     *   截图成功 / 截图失败 / 抛异常。
+     */
+    private fun withOverlayHiddenForCapture(block: ((() -> Unit)) -> Unit) {
+        val view = accessibilityOverlayView
+        val original = view?.visibility
+        val action = OverlayCaptureVisibilityPolicy.decide(original)
+
+        var restored = false
+        val restore = {
+            if (!restored) {
+                restored = true
+                if (action == OverlayCaptureVisibilityPolicy.Action.HIDE_AND_RESTORE) {
+                    runCatching {
+                        view?.visibility =
+                            OverlayCaptureVisibilityPolicy.restoreTo(original)
                     }
                 }
-            )
-        } catch (e: Throwable) {
-            Log.w(TAG, "takeScreenshot exception", e)
-            callback(null)
+            }
+        }
+
+        if (action == OverlayCaptureVisibilityPolicy.Action.HIDE_AND_RESTORE) {
+            runCatching { view?.visibility = android.view.View.INVISIBLE }
+            // 隐藏后要等一帧真正合成，否则截图可能仍拿到旧画面。
+            // post 到下一帧再发起截图；期间用超时兜底防 post 丢失。
+            val posted = mainHandler.post { runCatching { block(restore) } }
+            if (!posted) restore()
+            mainHandler.postDelayed({ restore() }, CAPTURE_RESTORE_GUARD_MS)
+        } else {
+            runCatching { block(restore) }.onFailure { restore() }
         }
     }
 
@@ -5260,27 +5326,34 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
             if (answered.compareAndSet(false, true)) callback(bytes)
         }
         mainHandler.postDelayed({ finish(null) }, CAPTURE_WATCHDOG_MS)
-        try {
-            takeScreenshot(
-                android.view.Display.DEFAULT_DISPLAY,
-                { it.run() },
-                object : AccessibilityService.TakeScreenshotCallback {
-                    override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
-                        val bytes = runCatching { encodePngWithRegion(screenshot, region) }.getOrNull()
-                        try { screenshot.hardwareBuffer.close() } catch (_: Throwable) {}
-                        // 不再比对 currentRequestId：本次拿到的图就是本次请求的结果，
-                        // 是否采用由 Dart 侧的 _coordinator.accept(requestId) 决定。
-                        finish(bytes)
+        // ⚠️ 2026-12-03：题图区域截图同样要藏浮层 —— 浮层若压住题图，
+        // 裁出来的"题图"会带着浮窗内容，dHash 直接失去区分意义。
+        withOverlayHiddenForCapture { done ->
+            try {
+                takeScreenshot(
+                    android.view.Display.DEFAULT_DISPLAY,
+                    { it.run() },
+                    object : AccessibilityService.TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
+                            val bytes = runCatching { encodePngWithRegion(screenshot, region) }.getOrNull()
+                            try { screenshot.hardwareBuffer.close() } catch (_: Throwable) {}
+                            // 不再比对 currentRequestId：本次拿到的图就是本次请求的结果，
+                            // 是否采用由 Dart 侧的 _coordinator.accept(requestId) 决定。
+                            done()
+                            finish(bytes)
+                        }
+                        override fun onFailure(errorCode: Int) {
+                            Log.w(TAG, "captureImageRegion failed code=$errorCode")
+                            done()
+                            finish(null)
+                        }
                     }
-                    override fun onFailure(errorCode: Int) {
-                        Log.w(TAG, "captureImageRegion failed code=$errorCode")
-                        finish(null)
-                    }
-                }
-            )
-        } catch (e: Throwable) {
-            Log.w(TAG, "captureImageRegion exception", e)
-            finish(null)
+                )
+            } catch (e: Throwable) {
+                Log.w(TAG, "captureImageRegion exception", e)
+                done()
+                finish(null)
+            }
         }
     }
 
@@ -5322,33 +5395,41 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
         }
         // 看门狗：takeScreenshot 的 onSuccess/onFailure 都没到（框架异常/被节流）时兜底。
         mainHandler.postDelayed({ finish(null) }, CAPTURE_WATCHDOG_MS)
-        try {
-            takeScreenshot(
-                android.view.Display.DEFAULT_DISPLAY,
-                { it.run() },
-                object : AccessibilityService.TakeScreenshotCallback {
-                    override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
-                        val bytes = runCatching { encodeCroppedPng(screenshot) }.getOrNull()
-                        try {
-                            screenshot.hardwareBuffer.close()
-                        } catch (_: Throwable) {}
-                        lastScreenshotBytes = bytes
-                        // ⚠️ 2026-11-30 修复：同 captureImageRegion 的问题 ——
-                        // 不再比对 currentRequestId 来丢弃结果。连续请求时后一个会把
-                        // 前一个顶掉，导致所有请求都回 null（实测连发 5 次全超时）。
-                        // 是否采用由 Dart 侧 _coordinator.accept(requestId) 决定。
-                        finish(bytes)
-                    }
+        // ⚠️ 2026-12-03：AI 读屏走的就是这个入口，同样必须先把浮层藏起来。
+        // 浮层压在卷面底部「答案 A / 回答正确」上时，整屏截图里答案区是被盖住的，
+        // OCR 读不到答案 ⇒ verdict=unknown ⇒ 新题不入库（用户："答了很多新题还是两道"）。
+        withOverlayHiddenForCapture { done ->
+            try {
+                takeScreenshot(
+                    android.view.Display.DEFAULT_DISPLAY,
+                    { it.run() },
+                    object : AccessibilityService.TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
+                            val bytes = runCatching { encodeCroppedPng(screenshot) }.getOrNull()
+                            try {
+                                screenshot.hardwareBuffer.close()
+                            } catch (_: Throwable) {}
+                            lastScreenshotBytes = bytes
+                            // ⚠️ 2026-11-30 修复：同 captureImageRegion 的问题 ——
+                            // 不再比对 currentRequestId 来丢弃结果。连续请求时后一个会把
+                            // 前一个顶掉，导致所有请求都回 null（实测连发 5 次全超时）。
+                            // 是否采用由 Dart 侧 _coordinator.accept(requestId) 决定。
+                            done()
+                            finish(bytes)
+                        }
 
-                    override fun onFailure(errorCode: Int) {
-                        Log.w(TAG, "takeScreenshot failed code=$errorCode")
-                        finish(null)
+                        override fun onFailure(errorCode: Int) {
+                            Log.w(TAG, "takeScreenshot failed code=$errorCode")
+                            done()
+                            finish(null)
+                        }
                     }
-                }
-            )
-        } catch (e: Throwable) {
-            Log.w(TAG, "takeScreenshot exception", e)
-            finish(null)
+                )
+            } catch (e: Throwable) {
+                Log.w(TAG, "takeScreenshot exception", e)
+                done()
+                finish(null)
+            }
         }
     }
 
@@ -5870,19 +5951,34 @@ internal fun missDisplayAnswer(rawAnswer: String): String {
     val alreadyGuided = body.contains("点右上角紫色 AI") || body.contains("未搜到答案")
     if (alreadyGuided) return body
 
-    val steps = "› 点右上角紫色 AI 按钮重试\n› 或用 ⋯ 里的「录入题目」手动搜"
+    // ⚠️ 2026-12-03 文案优化（用户："图一悬浮窗提示优化一下"）。
+    //
+    // 旧版三段结构在真机上很占地方 —— 弹窗本来就压着卷面底部，
+    // 再多一行备选路径就把答案区盖得更死（这轮同时修了截图遮答案的根因）。
+    //
+    //     读屏失败：截图无响应
+    //
+    //     › 点右上角紫色 AI 按钮重试
+    //     › 或用 ⋯ 里的「录入题目」手动搜
+    //
+    // 现在压成一行主操作 + 一行备选，且备选只在**确实有必要**时才出现：
+    //   · 主操作永远是「怎么再试一次」，用 · 分隔而不是列表符号，
+    //     视觉上比两行 › 更轻，也不会让人觉得是两步操作；
+    //   · 备选路径合并成同一行的尾注，去掉单独的 › 前缀 ——
+    //     它本来就是「主操作不行时」的替代，不是并列步骤。
+    val steps = "点右上角紫色 AI 重试 · 或用 ⋯ →「录入题目」"
 
     // 原因段：去掉 Dart 侧可能带上的「未命中」纯占位，那没有信息量。
     val reason = body
         .lineSequence()
         .map { it.trim() }
         .filter { it.isNotEmpty() && it != "未命中" }
-        .joinToString("\n")
+        .joinToString(" ")
         .trim()
     return if (reason.isEmpty()) {
-        "未搜到答案\n\n$steps"
+        "未搜到答案 · $steps"
     } else {
-        "$reason\n\n$steps"
+        "$reason · $steps"
     }
 }
 

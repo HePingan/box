@@ -696,36 +696,58 @@ class OverlayGeometryPolicyTest {
         assertEquals(1, result.split(suffix).size - 1)
     }
 
+    // ── 2026-12-03：miss 文案压成一行（用户："图一悬浮窗提示优化一下"）────────
+    //
+    // 旧版三段结构（原因 + 空行 + 两行 › 步骤）在真机上很占地方，
+    // 弹窗本来就压着卷面底部，再多一行就把「答案 A / 回答正确」盖得更死
+    // （这轮同时修了截图遮答案的根因，见 OverlayCaptureVisibilityPolicy）。
+    //
+    // 新结构：`原因 · 主操作 · 备选`，单行，用 · 分隔。
+    // 这批断言原来锁定的是 2026-09-18 的老文案（"未搜到答案。点右上角紫色 AI 按钮，
+    // 用 AI 联网搜题。"），但代码在 2026-11-30 就改成了 `未搜到答案\n\n› …`——
+    // 测试从那时起就是失败的（本轮实测 3 条 miss body 用例长期红）。现在一并更正。
+
+    private val missSteps = "点右上角紫色 AI 重试 · 或用 ⋯ →「录入题目」"
+
     @Test
-    fun `miss body - empty input falls back to full hint sentence`() {
+    fun `miss body - empty input falls back to single-line hint`() {
         val result = missDisplayAnswer("")
-        assertEquals("未搜到答案。点右上角紫色 AI 按钮，用 AI 联网搜题。", result)
+        assertEquals("未搜到答案 · $missSteps", result)
+        // 单行：不含换行，避免把弹窗撑高挡住答案区
+        assertFalse("必须是单行（不撑高弹窗去盖答案区）", result.contains("\n"))
     }
 
     @Test
-    fun `miss body - bare unhit label falls back to full hint sentence`() {
+    fun `miss body - bare unhit label falls back to single-line hint`() {
         val result = missDisplayAnswer("未命中")
-        assertEquals("未搜到答案。点右上角紫色 AI 按钮，用 AI 联网搜题。", result)
+        assertEquals("未搜到答案 · $missSteps", result)
     }
 
     @Test
-    fun `miss body - arbitrary first line appends suffix once`() {
-        // 普通题面（非 hint 句）：首行 + 空行 + 指路后缀，后缀仅出现一次
+    fun `miss body - reason and steps joined by middle dot on one line`() {
         val input = "1. 下列哪个是哺乳动物？\nA. 蛇 B. 虎 C. 鱼 D. 蛙"
         val result = missDisplayAnswer(input)
-        val suffix = "点右上角紫色 AI 按钮，用 AI 联网搜题。"
-        assertTrue("应包含首行", result.contains("1. 下列哪个是哺乳动物？"))
-        assertEquals("后缀只能出现一次", 1, result.split(suffix).size - 1)
-        assertTrue("后缀在首行之后", result.indexOf(suffix) > result.indexOf("哺乳动物"))
+        assertTrue("应包含原因", result.contains("哺乳动物"))
+        assertTrue("应包含主操作", result.contains("点右上角紫色 AI 重试"))
+        assertTrue("应包含备选路径", result.contains("录入题目"))
+        // ⚠️ 注意：missSteps 内部本来就用 · 分隔主操作与备选，
+        // 且原因段多行会先 join 成单行，所以不能断言「· 只出现一次」。
+        // 真正要锁的是：原因整体在前、步骤整体在后、中间用 · 连接、全文单行。
+        val reasonPart = "1. 下列哪个是哺乳动物？ A. 蛇 B. 虎 C. 鱼 D. 蛙"
+        assertTrue("原因必须完整保留（含选项行）", result.contains(reasonPart))
+        assertTrue(
+            "原因与步骤之间必须有 · 分隔",
+            result.contains("$reasonPart · 点右上角紫色 AI 重试"),
+        )
+        assertEquals("必须单行（不撑高弹窗去盖答案区）", 1, result.lines().size)
+        assertTrue("原因在前", result.indexOf("哺乳动物") < result.indexOf("点右上角紫色 AI"))
     }
 
     @Test
-    fun `miss body - marker-stripped bare 未命中 label falls back to full hint sentence`() {
+    fun `miss body - marker-stripped bare 未命中 label falls back to single-line hint`() {
         // 调用方 updateAccessibilityOverlayView 传入前已 strip SIM marker
-        // （rawAnswer.replace(SIM_REGEX)），函数收到的实际是纯文本。
-        // "未命中" 单独作为答案行 → 走兜底句。
         val result = missDisplayAnswer("未命中")
-        assertEquals("未搜到答案。点右上角紫色 AI 按钮，用 AI 联网搜题。", result)
+        assertEquals("未搜到答案 · $missSteps", result)
     }
 
     // ── badgeState：标题栏相似度胶囊文案+配色（2026-09-18 截图定位的 hit 无相似度矛盾）──
