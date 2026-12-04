@@ -1449,14 +1449,16 @@ class QuizPluginEntry {
 
       // ---------- AI 答案兜底（考试模式唯一出路）----------
       //
-      // ⚠️ 2026-12-03：考试模式下卷面不显示答案，`readback.correctText` 恒为空
-      // ⇒ verdict=unknown ⇒ 下面 record() 直接返回 skipped，用户答的题全部白费。
+      // ⚠️ 2026-12-03（455）：考试模式下卷面不显示答案，`readback.correctText`
+      // 恒为空 ⇒ verdict=unknown ⇒ 下面 record() 直接返回 skipped，
+      // 用户答的题全部白费（这就是「待确认一直 2 条」的真根因）。
       //
-      // AI 读屏已经算出答案，这里经 VisionAnswerAdoption 闸门判定后采信：
-      //   · 题库答案与 AI 一致  ⇒ adopt，用它入库
+      // AI 读屏已经算出答案，这里经 VisionAnswerAdoption 闸门判定：
+      //   · 题库答案与 AI 一致  ⇒ adopt（题库已有，用 AI 答案核对）
       //   · 冲突 / 题库多互斥答案 / AI 置信度低 ⇒ reject，跳过
-      //   · 新题（题库没有）⇒ needsConfirm，进待确认让人看一眼（不静默写）
+      //   · 新题（题库没有）⇒ needsConfirm，**进待确认让人看一眼**
       String? adoptedAnswer;
+      var adoptNeedsConfirm = false;
       if (readback.correctText.trim().isEmpty && visionResult != null) {
         final ai = VisionAnswerAdoption.fromResult(visionResult);
         if (ai != null) {
@@ -1483,21 +1485,40 @@ class QuizPluginEntry {
             },
             level: LogLevel.info,
           );
+          // ⚠️ 2026-12-03（455 修复）：原来这里只处理 adopt，
+          // `needsConfirm` **一行代码都没有** —— 注释承诺「进待确认」，
+          // 实际 `adoptedAnswer` 保持 null、readback 仍是空答案、
+          // record() 提前返回 ⇒ 真正的新题一条都收不进来。
+          //
+          // 这正是用户「我答了很多新题了，为啥子还是两道」的最后一环：
+          // 454 的闸门判对了（日志会写 needsConfirm），但判完就把结果扔了。
           if (verdict == VisionAnswerVerdict.adopt) {
             adoptedAnswer = ai.text;
+          } else if (verdict == VisionAnswerVerdict.needsConfirm) {
+            // 新题：题库没有可交叉验证的答案，只进待确认，不静默写。
+            adoptedAnswer = ai.text;
+            adoptNeedsConfirm = true;
           }
         }
       }
-      // 采信时构造一个"虚拟回读"：把 AI 答案当作卷面上读到的答案。
+      // 用 AI 答案构造"虚拟回读"。
       //
-      // ⚠️ verdict 必须置 correct 而不是 unknown —— `record()` 里
-      // `!isWrong` 会走「答对且题库已有 ⇒ alreadyKnown 跳过」分支。
-      // 这里语义上确实等价于"答案已知且可信"，且题库答案经交叉验证一致，
-      // 所以 alreadyKnown 是对的（无需重复收录）。新题则走 needsConfirm 之外的
-      // 正常新题分支（题库没有 ⇒ same.isEmpty）。
+      // verdict 的选择决定 record() 走哪条路，是整个链路的开关：
+      //   · adopt（题库已有，答案经交叉验证一致）
+      //       ⇒ correct：语义就是"答案已知且可信"。record() 会因为
+      //         「答对且题库已有」走 alreadyKnown 早退 —— 这是对的，
+      //         题库已经有这题了，不需要再确认一遍。
+      //   · needsConfirm（新题，无交叉验证）
+      //       ⇒ **unknown**：绝不能置 correct！置 correct 会撞上
+      //         record() 第 279 行 `!isWrong && !allowWhenNotWrong` 直接
+      //         跳过（用户默认没开 learnFromAnswerOnly），新题又收不进来。
+      //         而 unknown + 下面 allowWhenNotWrong=true 正好走通
+      //         「见答案即入库 → 题库没有 → newQuestion → 进待确认」。
       if (adoptedAnswer != null) {
         readback = QuizAnswerReadback(
-          verdict: QuizAnswerVerdict.correct,
+          verdict: adoptNeedsConfirm
+              ? QuizAnswerVerdict.unknown
+              : QuizAnswerVerdict.correct,
           correctText: adoptedAnswer,
           chosenText: '',
         );
@@ -1539,7 +1560,19 @@ class QuizPluginEntry {
         options: options,
         readback: readback,
         questionType: parsed.questionType,
-        allowWhenNotWrong: config.learnFromAnswerOnly,
+        // ⚠️ 2026-12-03（455）：`adoptNeedsConfirm` 为真时必须放开这个开关。
+        //
+        // 考试模式永远拿不到「答对/答错」信号（卷面不显示答案），
+        // 所以"非答错需要显式允许"这道门槛对考试模式是死路：
+        // 用户默认 `learnFromAnswerOnly=false`，新题会在 record() 第 279 行
+        // 被拦掉，一条都进不来。
+        //
+        // 语义上没有放松安全性：放开后走的是「见答案即入库」分支，
+        // 而这条路**只收新题**（题库已有同题时 452 的 alreadyKnown 会早退），
+        // 且新题一律进待确认由用户过目才推送。真正防脏数据的是
+        // VisionAnswerAdoption 的交叉验证闸门，不是这个开关。
+        allowWhenNotWrong:
+            config.learnFromAnswerOnly || adoptNeedsConfirm,
         analysis: parsed.analysis,
         imagePath: savedImage?.path,
         imageSha256: savedImage?.sha256,
