@@ -11,6 +11,7 @@ import '../../../design_system/app_tokens.dart';
 
 import '../domain/quiz_bank.dart';
 import '../domain/quiz_item_issues.dart';
+import '../domain/quiz_learn_pending_store.dart';
 import '../data/quiz_cloud_pull.dart';
 import '../data/quiz_cloud_push.dart';
 import '../data/quiz_cloud_sync.dart';
@@ -98,7 +99,20 @@ class _QuizBankViewPageState extends State<QuizBankViewPage>
   int _pullDone = 0;
   int _pullTotal = -1;
   String? _coverageHint;
-  String _originFilter = 'all'; // all | cloud | local | unpushed
+  String _originFilter = 'all'; // all | cloud | local | unpushed | pending
+
+  /// 自动学习产生、尚未推送的题 id 集合。
+  ///
+  /// ⚠️ 2026-12-04（456）：用户诉求「把自动学习的题放入题库查看插件」。
+  ///
+  /// 待确认的题**本来就在题库里** —— `QuizLearnPendingStore.add()` 之前
+  /// `QuizBankStorage.upsertItem()` 已经把题写进本地库（见
+  /// `QuizLearnRecorder._recordCore` 的 newQuestion 分支）。
+  /// 所以这里不需要额外拉取题目内容，只要这个 id 集合就能筛出来。
+  ///
+  /// 之前题库页完全没有这个维度，用户只能去「自动学习」设置页看待确认，
+  /// 两者数据源不同、数量也对不上（服务端 pending ≠ 本地待确认）。
+  Set<String> _pendingIds = const {};
   String _categoryFilter = ''; // empty = all
   /// 问题筛查（P1）：'' = 不筛；否则只显示有该类问题的题。
   /// 值：'outOfRange' | 'missingImage' | 'answerConflict' | 'emptyAnswer'
@@ -144,9 +158,19 @@ class _QuizBankViewPageState extends State<QuizBankViewPage>
     await QuizBankCache.instance.reload();
     final items = QuizBankCache.instance.items;
     final status = await _cloudPull.loadStatus();
+    // ⚠️ 2026-12-04（456）：同时读待确认队列，供「待确认」筛选器用。
+    // 失败不能影响题库页（它只是个附加维度）：异常时保持空集合。
+    Set<String> pendingIds = const {};
+    try {
+      final pending = await QuizLearnPendingStore.load();
+      pendingIds = pending.map((e) => e.questionId).toSet();
+    } catch (_) {
+      pendingIds = const {};
+    }
     if (!mounted) return;
     setState(() {
       _items = items;
+      _pendingIds = pendingIds;
       _selectedIds.removeWhere((id) => !items.any((e) => e.id == id));
       // 问题筛查数据：全库算一次，筛选/角标/空状态文案都读它。
       _issues = analyzeQuizIssues(items);
@@ -254,6 +278,9 @@ class _QuizBankViewPageState extends State<QuizBankViewPage>
       filtered = filtered.where((e) => !e.isCloud).toList();
     } else if (_originFilter == 'unpushed') {
       filtered = filtered.where((e) => e.isUnpushedLocal).toList();
+    } else if (_originFilter == 'pending') {
+      // 自动学习产生、待用户确认的题（2026-12-04 / 456）
+      filtered = filtered.where((e) => _pendingIds.contains(e.id)).toList();
     }
     if (_categoryFilter.isNotEmpty) {
       filtered = filtered
@@ -1253,6 +1280,24 @@ class _QuizBankViewPageState extends State<QuizBankViewPage>
                     selected: _originFilter == 'unpushed',
                     onSelected: (_) {
                       setState(() => _originFilter = 'unpushed');
+                      _applyFilter();
+                    },
+                  ),
+                  const SizedBox(width: 6),
+                  // ⚠️ 2026-12-04（456）：自动学习的题在这里可见。
+                  //
+                  // 用户诉求原话：「把自动学习的题放入题库查看插件」。
+                  // 带上数量角标 —— 待确认是否在增长，一眼就能看出来，
+                  // 不必再去「自动学习」设置页数卡片。
+                  FilterChip(
+                    label: Text(
+                      _pendingIds.isEmpty
+                          ? '待确认'
+                          : '待确认 ${_pendingIds.length}',
+                    ),
+                    selected: _originFilter == 'pending',
+                    onSelected: (_) {
+                      setState(() => _originFilter = 'pending');
                       _applyFilter();
                     },
                   ),

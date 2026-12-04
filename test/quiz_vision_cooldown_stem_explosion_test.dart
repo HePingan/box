@@ -46,8 +46,22 @@ void main() {
     ).readAsStringSync();
 
     test('题库爆炸的题要把 bypassRepeatCooldown 传进读屏链路', () {
-      expect(dart.contains('bypassRepeatCooldown: textPathResult?.stemExplosion ?? false'), isTrue,
-          reason: '标志图题唯一出路是 AI 读屏，不许被冷却挡住');
+      // ⚠️ 2026-12-04（456）更新：原来是硬编码
+      //   `bypassRepeatCooldown: textPathResult?.stemExplosion ?? false`
+      // 现在提取成局部变量并合并三个条件（stemExplosion / refused / !isSuccess）。
+      // 理由：`_lastVisionOk=true` 只代表「上次 AI 出过答案」，不代表题已入库；
+      // 只豁免爆炸题会让"题库真没有的新题"永远被冷却挡住，
+      // 学习链路（挂在 visionResult != null 之后）永不执行。
+      expect(
+        dart.contains('bypassRepeatCooldown: bypassRepeatCooldown'),
+        isTrue,
+        reason: '标志图题唯一出路是 AI 读屏，不许被冷却挡住',
+      );
+      expect(
+        dart.contains('(textPathResult?.stemExplosion ?? false)'),
+        isTrue,
+        reason: '爆炸题豁免必须保留（456 只是扩展条件，没有删掉原有的）',
+      );
     });
 
     test('冷却时长按上次成败分流', () {

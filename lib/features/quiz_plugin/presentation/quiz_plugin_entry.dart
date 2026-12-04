@@ -2115,6 +2115,29 @@ class QuizPluginEntry {
 
     // AI 读屏兜底（B 档）：走到这里说明题干搜本地库未命中、OCR 文字搜也未命中。
     // 用户 2026-09-13 拍板「所有本地未命中的题」都交给大模型读屏。
+    //
+    // ⚠️ 2026-12-04（456）：冷却豁免条件从「仅 stemExplosion」扩到
+    // 「题库真没有这题（新题）」。
+    //
+    // 真机 2026-12-04 18:51 日志（1.21.98+455，考试模式）：
+    //   18:51:36 读屏跳过：同一屏冷却中 cooldownMs=10000 lastOk=true reason=上次已出答案
+    //   18:51:36 PARSE ... answer=(空) q="这个标志是何含义？"
+    //   18:51:36 RESULT 本地题库有这题但拒绝作答（答案互斥），转读屏 tied=225
+    // 结果：日志里既没有「AI 答案兜底判定」也没有「学习入库」——
+    // 学习链路挂在 `visionResult != null` 之后，AI 被冷却挡掉就永远不执行。
+    //
+    // 关键：`_lastVisionOk=true` 只说明「上次 AI 对这道题出过答案」，
+    // **不等于这题已经入库**。用户装的 455 之前根本没收过学习结果，
+    // 于是这题永远命中「上次成功」的冷板凳，新题一条都进不来。
+    //
+    // 现在：只要本题**不是题库里已有答案的题**（即本地没命中，或命中的是
+    // 拒绝作答的爆炸题/互斥题），冷却窗口内也允许重跑 AI。
+    // 代价可控 —— 这类题本来就必须问 AI 才能答，不存在"白问"。
+    final bankHasAnswer = textPathResult?.isSuccess ?? false;
+    final bypassRepeatCooldown =
+        (textPathResult?.stemExplosion ?? false) ||
+        (textPathResult?.refused ?? false) ||
+        !bankHasAnswer;
     final visionResult = await _tryVisionFallback(
       config,
       _engineForAutoSearch ??= QuizEngine(config: config),
@@ -2123,7 +2146,7 @@ class QuizPluginEntry {
       requestFingerprint: fingerprint,
       // 题库已判「同题干候选爆炸」（标志图题）⇒ 本地库永远无解，
       // 唯一出路就是 AI 读屏，不许被「同一屏冷却」挡在外面。
-      bypassRepeatCooldown: textPathResult?.stemExplosion ?? false,
+      bypassRepeatCooldown: bypassRepeatCooldown,
     );
     if (visionResult != null && visionResult.isSuccess) {
       // 同一道题的读屏答案不允许被「期间又抓了一屏」否掉。
