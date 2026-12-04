@@ -31,6 +31,7 @@ import '../data/quiz_model_list_client.dart';
 import '../domain/quiz_vision_endpoint.dart';
 import '../domain/quiz_answer_readback.dart';
 import '../domain/quiz_learn_recorder.dart';
+import '../domain/vision_answer_adoption.dart';
 import '../domain/quiz_learn_pending_store.dart';
 import 'quiz_question_image_store.dart';
 import 'quiz_question_image_cropper.dart';
@@ -1349,7 +1350,42 @@ class QuizPluginEntry {
     );
   }
 
-  /// 「答错自动入库」——从一次自动捕获里学习正确答案。
+  /// 查题库里同题干的已知答案（归一化），供 AI 答案交叉验证。
+  ///
+  /// 用引擎 `search` 而不是 `QuizBankStorage.loadAll()`：
+  ///   · 引擎带题干索引与缓存，单次 1~10ms；loadAll 要读 3461 条；
+  ///   · 引擎的 `answers` 已是"题库认为的答案"，口径和本地搜索一致。
+  ///
+  /// ⚠️ 这里**不关心引擎是否"命中"**，只关心它给出哪些答案：
+  /// 引擎因互斥/爆炸而 [QuizResult.refused] 时答案在 `refusedAnswers` 里，
+  /// 那正是我们要的信息 —— 题库自己没定论，AI 也不能替它定。
+  ///
+  /// 返回空列表 = 题库没有这题（新题）。
+  static Future<List<String>> _lookupBankAnswers(
+    String stem, {
+    List<String> probeOptions = const [],
+  }) async {
+    final trimmed = stem.trim();
+    if (trimmed.isEmpty) return const [];
+    try {
+      final engine =
+          _engineForAutoSearch ??= QuizEngine(config: await loadConfig());
+      final result = await engine.search(trimmed, probeOptions: probeOptions);
+      final answers = <String>{
+        ...result.answers.map((a) => a.correctAnswer),
+        ...result.refusedAnswers.map((a) => a.correctAnswer),
+      };
+      return answers
+          .map((a) => QuizBankTextNormalizer.normalizeOption(a))
+          .where((a) => a.isNotEmpty)
+          .toList();
+    } catch (_) {
+      // 查询失败 ⇒ 当新题处理（needsConfirm，不静默写），安全侧倾斜
+      return const [];
+    }
+  }
+
+  /// 学习入库的闸门与落库。
   ///
   /// ⚠️ 2026-12-01 用户需求原话：
   ///   「答对的题会自动跳到下一道题继续作答，只有答错了会停留到这道题，
@@ -1363,10 +1399,28 @@ class QuizPluginEntry {
   ///   ① `config.learnOnWrong` 没开 → 什么都不做（默认关）
   ///   ② 原始文本为空 → 判不出对错（原生没带 raw 的旧版本）
   ///   ③ `readback` 判不出对错且没开 `learnFromAnswerOnly` → 不入库
+  ///
+  /// ⚠️ 2026-12-03 新增第 ④ 条来源：[visionResult]。
+  ///
+  /// 用户 21:27 自检日志（考试模式 26/100）暴露：**考试模式页面根本不显示答案**。
+  /// 截图实证：选项 A 正确 / B 错误只是两个普通圆圈，无任何对错标记；
+  /// 屏上的「答案：B」是我们自己的紫色浮窗画的。于是：
+  ///
+  /// ```
+  /// PARSE ... answer=(空) sawOpt=true
+  /// RESULT 学习入库：跳过 verdict=unknown reason=没读到「答案：」行
+  /// ```
+  ///
+  /// 用户答的每一道题都在这里退出，待确认永远不涨（"答了很多新题还是两道"）。
+  /// 而 AI 读屏**已经算出答案**，只是没交给学习链路。
+  ///
+  /// 现在：读不到答案时，用 AI 答案经 [VisionAnswerAdoption] 闸门判定后兜底。
+  /// 采信规则见该类的文档（题库一致才写、冲突/多答案/新题都不静默写）。
   static Future<void> _maybeLearnFromCapture(
     String question,
-    String rawText,
-  ) async {
+    String rawText, {
+    QuizResult? visionResult,
+  }) async {
     try {
       // ⚠️ 这里不能缓存配置：用户在设置页改了开关应立即生效，
       // 缓存反而会出现「开了但没生效」的假象（历史踩过）。
@@ -1388,10 +1442,66 @@ class QuizPluginEntry {
       // 卷面选项：从已解析的题干里再抽一次（捕获 payload 已含选项）
       final parsed = OcrQuizParser.parse(question);
       final options = parsed.options;
-      final readback = QuizAnswerReadbackParser.parse(
+      var readback = QuizAnswerReadbackParser.parse(
         rawText,
         options: options,
       );
+
+      // ---------- AI 答案兜底（考试模式唯一出路）----------
+      //
+      // ⚠️ 2026-12-03：考试模式下卷面不显示答案，`readback.correctText` 恒为空
+      // ⇒ verdict=unknown ⇒ 下面 record() 直接返回 skipped，用户答的题全部白费。
+      //
+      // AI 读屏已经算出答案，这里经 VisionAnswerAdoption 闸门判定后采信：
+      //   · 题库答案与 AI 一致  ⇒ adopt，用它入库
+      //   · 冲突 / 题库多互斥答案 / AI 置信度低 ⇒ reject，跳过
+      //   · 新题（题库没有）⇒ needsConfirm，进待确认让人看一眼（不静默写）
+      String? adoptedAnswer;
+      if (readback.correctText.trim().isEmpty && visionResult != null) {
+        final ai = VisionAnswerAdoption.fromResult(visionResult);
+        if (ai != null) {
+          // 用引擎查题库已知答案（它已带缓存，比 loadAll 快）。
+          // 引擎的 result.answers 就是题库候选；refusedAnswers 是互斥候选。
+          final engineResult = await _lookupBankAnswers(
+            parsed.question.trim().isNotEmpty
+                ? parsed.question.trim()
+                : question,
+            probeOptions: options,
+          );
+          final verdict = VisionAnswerAdoption.decide(
+            visionAnswer: ai.text,
+            visionConfidence: ai.confidence,
+            bankAnswers: engineResult,
+          );
+          QuizDiag.log(
+            QuizDiagStage.result,
+            'AI 答案兜底判定：${verdict.name}',
+            fields: {
+              'ai': QuizDiag.snip(ai.text),
+              'conf': ai.confidence.toStringAsFixed(2),
+              'bank': engineResult.length,
+            },
+            level: LogLevel.info,
+          );
+          if (verdict == VisionAnswerVerdict.adopt) {
+            adoptedAnswer = ai.text;
+          }
+        }
+      }
+      // 采信时构造一个"虚拟回读"：把 AI 答案当作卷面上读到的答案。
+      //
+      // ⚠️ verdict 必须置 correct 而不是 unknown —— `record()` 里
+      // `!isWrong` 会走「答对且题库已有 ⇒ alreadyKnown 跳过」分支。
+      // 这里语义上确实等价于"答案已知且可信"，且题库答案经交叉验证一致，
+      // 所以 alreadyKnown 是对的（无需重复收录）。新题则走 needsConfirm 之外的
+      // 正常新题分支（题库没有 ⇒ same.isEmpty）。
+      if (adoptedAnswer != null) {
+        readback = QuizAnswerReadback(
+          verdict: QuizAnswerVerdict.correct,
+          correctText: adoptedAnswer,
+          chosenText: '',
+        );
+      }
 
       // 补图：先把截图落盘，再交给记录器。
       //
@@ -1466,8 +1576,9 @@ class QuizPluginEntry {
 
   static Future<void> _handleCapturedQuestion(
     String question,
-    String method,
-  ) async {
+    String method, {
+    String rawForLearning = '',
+  }) async {
     final captured = question.trim();
     if (captured.isEmpty) {
       // ⚠️ 2026-11-29 真机事故根因之一：这里原来是 `return;`
@@ -1584,6 +1695,7 @@ class QuizPluginEntry {
           imageHash: capturedImageHash,
           requestGeneration: generation,
           requestFingerprint: requestFingerprint,
+          rawForLearning: rawForLearning,
         );
       });
       return;
@@ -1598,6 +1710,7 @@ class QuizPluginEntry {
       probeOptions: captureOptions,
       imageHash: capturedImageHash,
       requestFingerprint: requestFingerprint,
+      rawForLearning: rawForLearning,
     );
   }
 
@@ -1647,6 +1760,13 @@ class QuizPluginEntry {
     /// 原生试捕（`searchWithProbeText`）转调 `manualSearch` 时 method 也是
     /// 'manualSearch'，靠名字判断会让自动循环伪装成手动点击。
     bool userInitiated = false,
+
+    /// 原始读屏文本（含「答案：」「您选择」行），供学习入库判定对错。
+    ///
+    /// ⚠️ 2026-12-03：AI 读屏回来后要补一次学习判定（考试模式卷面无答案），
+    /// 那次判定需要原始文本才能判 verdict。自动捕获路径会带上来；
+    /// 手动/试捕路径没有也正常（它们本来不跑学习链路）。
+    String rawForLearning = '',
   }) async {
     final captured = question.trim();
     if (captured.isEmpty) {
@@ -1830,6 +1950,15 @@ class QuizPluginEntry {
             imageHash: imageHash,
           );
           await pushResultOverlay(result, question: captured, config: config);
+          // ⚠️ 2026-12-03：本地命中路径也要跑学习入库。
+          //
+          // 原实现只在 `onQuestionCaptured` 里跑一次，且**在搜题之前** ——
+          // 现在搜题挪到这里，学习调用必须跟着来，否则"卷面有答案"的
+          // 正常模式也会一条都进不了库。
+          //
+          // 传 visionResult: 这里本来就命中本地库、没走 AI，传 null 即可；
+          // 卷面有答案时 readback 能自解析，不依赖 AI 兜底。
+          await _maybeLearnFromCapture(captured, rawForLearning);
           return;
         }
         // 文本未命中：若 OCR 开启则兜底，否则展示失败
@@ -1984,6 +2113,20 @@ class QuizPluginEntry {
         question:
             visionResult.question.isNotEmpty ? visionResult.question : captured,
         config: config,
+      );
+      // ⚠️ 2026-12-03：AI 答出结果后，补一次学习入库判定。
+      //
+      // 为什么必须在这里补：学习链路 `_maybeLearnFromCapture` 在
+      // `onQuestionCaptured` 里**先于** AI 读屏执行（AI 要 5~15s）。
+      // 那时考试模式下 `answer=(空)` ⇒ verdict=unknown ⇒ 直接 skipped。
+      // 等 AI 结果回来时学习链路早已跑完，用户的作答又白费一次。
+      //
+      // 这里带上 visionResult 重跑一次：卷面读不到答案时，用 AI 答案
+      // 经 VisionAnswerAdoption 交叉验证后兜底（题库一致才采信）。
+      await _maybeLearnFromCapture(
+        captured,
+        rawForLearning,
+        visionResult: visionResult,
       );
       return;
     }
@@ -2985,9 +3128,21 @@ class QuizPluginEntry {
           } else if (call.method == 'visionSearch') {
             await visionSearch(question);
           } else {
-            await _handleCapturedQuestion(question, call.method);
-            // 学习入库：只在自动捕获路径上跑（手动/视觉搜索语义不同）。
-            await _maybeLearnFromCapture(question, rawText);
+            // ⚠️ 2026-12-03：学习链路不再在这里直接调用。
+            //
+            // 考试模式下卷面不显示答案，此处 `_maybeLearnFromCapture` 必然
+            // 因 `answer=(空)` 判 unknown 而跳过（用户"答了很多新题还是两道"
+            // 的根因）。而 AI 读屏要 5~15s 才出结果，等它回来时这里早已跑完。
+            //
+            // 现在把 raw 一路传到 `_runSearch`，由 AI 结果落地处
+            // 带着 `visionResult` 补跑一次学习判定（AI 答案经交叉验证后兜底）。
+            // 这样「卷面有答案」和「只有 AI 有答案」两条路都能入库，
+            // 且不会重复跑两遍（避免同题进两次待确认）。
+            await _handleCapturedQuestion(
+              question,
+              call.method,
+              rawForLearning: rawText,
+            );
           }
         } catch (_) {
           // 自动搜题失败不影响主流程

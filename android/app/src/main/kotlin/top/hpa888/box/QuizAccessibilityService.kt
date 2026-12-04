@@ -5536,6 +5536,27 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
         val payload = if (debugCapture) buildDebugPayload(candidates, cleaned) else cleaned
 
         if (payload.isBlank()) return
+
+        // ⚠️ 2026-12-03（问题 C）：**解析页/技巧页帧不许当题目投递**。
+        //
+        // 用户 21:27 日志（考试模式翻页）实录：
+        //
+        //   PARSE parsed rawLines=6 lines=4 qLen=0 opts=0 sawOpt=false q=""
+        //   PARSE 题干为空：题库必然查不到，属解析器/采集问题
+        //   text="本题技巧 进环岛，逆时针。 - 试题详解 有问题 视频讲解"
+        //
+        // 用户当时在**做题**，屏幕上明明有题干和 A/B 选项，采集却抓到了
+        // 解析页的「本题技巧」区块 —— 因为翻页瞬间无障碍树还停在上一次的
+        // 解析页，而这份 payload 里含「题」字，通过了上面那层 QUIZ_KEYWORDS
+        // 粗过滤，被当成题目投递出去。
+        //
+        // 后果不只是浪费一轮检索：它会让 Dart 侧把这个垃圾指纹记进节流状态，
+        // 真正的新题反而被「同题冷却」挡在门外（表现为"采集落后一题"）。
+        //
+        // 这里直接用**整帧只含区块标题**来判：解析/技巧页的特征是
+        // 主要文字都是这些区块标题，而正常题目一定有题干正文。
+        if (!debugCapture && AnalysisHintFramePolicy.isHintFrame(cleaned)) return
+
         // 仅在同一屏幕稳定期内抑制重复；题目 A → B → A 必须再次投递，
         // 否则 Dart 无法恢复 A 的答案。Dart 层已有指纹/命中锁防重复搜题。
         //
