@@ -1,4 +1,5 @@
 import 'package:box/features/quiz_plugin/data/quiz_engine.dart';
+import 'quiz_bank.dart';
 
 /// ⚠️ 2026-12-03：**考试模式下用 AI 答案兜底学习入库**的采信闸门。
 ///
@@ -76,12 +77,40 @@ class VisionAnswerAdoption {
     if (ai.isEmpty) return VisionAnswerVerdict.reject;
     if (visionConfidence < minConfidence) return VisionAnswerVerdict.reject;
 
+    // ⚠️ 2026-12-04（459 修 Bug 3）：**AI 答案也必须归一化后再比**。
+    //
+    // 旧代码：
+    //   final normalized = bankAnswers.map((a) => a.trim())...   // 题库只 trim
+    //   return distinct.first == ai ? adopt : reject;            // AI 原样字面比
+    //
+    // 而 `_lookupBankAnswers` 返回的题库答案**已经过
+    // `QuizBankTextNormalizer.normalizeOption`**（去空白、转小写、剥 A./B. 前缀）。
+    // 于是：
+    //   题库「3分」 vs AI「A. 3分」/「3 分」/「3分。」 ⇒ 字面不等 ⇒ reject
+    //
+    // 这解释了真机日志里为什么大量 reject —— 不是 AI 答错，是比较方式错了。
+    // 空格、大小写、字母前缀、句末标点任意一个不同就会误判。
+    //
+    // 修法：两侧都走同一个 normalizeOption。
+    // 注意：如果 AI 只回裸字母（"A"），归一化后是 "a"，仍对不上正文
+    // ⇒ 调用点必须先用 `QuizLearnRecorder.resolveAnswerText` 把字母映射成
+    //   选项正文，再传进来（见 quiz_plugin_entry 的调用处）。
+    //
+    // ⚠️ 额外：`normalizeOption` **不剥句末标点**（它只处理 A./B. 前缀），
+    // 而 AI 回答常带句号（「正确。」）。不能改 normalizeOption ——
+    // 它同时用于题库匹配，改动会波及搜索与去重。
+    // 这里只对 AI 侧补一次尾部标点剥离，影响面限于采信判定。
+    final aiNorm = QuizBankTextNormalizer.normalizeOption(
+      _stripTrailingPunct(ai),
+    );
+    if (aiNorm.isEmpty) return VisionAnswerVerdict.reject;
+
     // 题库没有这题 ⇒ 无交叉验证。
     // ⚠️ 不能静默写入（AI 错了会永久污染），交给人确认。
     if (bankAnswers.isEmpty) return VisionAnswerVerdict.needsConfirm;
 
     final normalized = bankAnswers
-        .map((a) => a.trim())
+        .map((a) => QuizBankTextNormalizer.normalizeOption(a))
         .where((a) => a.isNotEmpty)
         .toList();
     if (normalized.isEmpty) return VisionAnswerVerdict.needsConfirm;
@@ -91,7 +120,21 @@ class VisionAnswerAdoption {
     final distinct = normalized.toSet();
     if (distinct.length > 1) return VisionAnswerVerdict.reject;
 
-    return distinct.first == ai ? VisionAnswerVerdict.adopt : VisionAnswerVerdict.reject;
+    return distinct.first == aiNorm
+        ? VisionAnswerVerdict.adopt
+        : VisionAnswerVerdict.reject;
+  }
+
+  /// 剥掉答案末尾的标点。
+  ///
+  /// `QuizBankTextNormalizer.normalizeOption` 只处理 `A.` / `B.` 这类**前缀**，
+  /// 不碰句末标点。而 AI 读屏输出常带句号（「正确。」「3分。」），
+  /// 题库里存的是干净形态 ⇒ 字面比较必然不等。
+  ///
+  /// ⚠️ 只在这里（采信判定）剥，不改 `normalizeOption` ——
+  /// 那个函数同时用于题库匹配/去重，改动会波及搜索行为。
+  static String _stripTrailingPunct(String s) {
+    return s.replaceAll(RegExp(r'[。．.、,，;；:：!！?？\s]+$'), '').trim();
   }
 
   /// 从 [QuizResult] 里安全取出 AI 答案与置信度。

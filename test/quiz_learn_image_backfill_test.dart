@@ -78,18 +78,30 @@ void main() {
   group('③ 补图接入学习链路', () {
     test('学习入口会截图并落盘', () {
       final src = _read(_entry);
-      final idx = src.indexOf('static Future<void> _maybeLearnFromCapture');
-      expect(idx, greaterThan(0));
-      // ⚠️ 2026-12-04（457）：原来断言 `captureImageRegionScreenshot`，
-      // 但 2026-12-03 就已经改成 `captureQuestionImageForLearning` 了
-      // （老入口依赖手动框选的题图区域，没框选就返回 null ⇒ 补图长期静默失败）。
-      // 旧断言能过，纯靠注释里还残留着旧名字 —— 注释一清就露馅。
-      // 现在断言真实入口。
-      final block = src.substring(idx, (idx + 6000).clamp(0, src.length));
-      expect(block.contains('captureQuestionImageForLearning'), isTrue,
+      // ⚠️ 2026-12-04（459）：**不要用"函数起点 + 固定窗口"定位**。
+      // 函数体随每次修复变长（457/458/459 各加了大段注释），
+      // 实测偏移已到 6269 字符，6000 窗口截不到 ⇒ 误报失败。
+      //
+      // 按 skill 的规矩：锚点用"要断言的那条语句"本身，向后取小窗口。
+      final callIdx = src.indexOf('captureQuestionImageForLearning()');
+      expect(callIdx, greaterThan(0),
           reason: '★ 这才是当前真实的补图入口；'
               'captureImageRegionScreenshot 依赖手动框选，早就不用了');
-      expect(block.contains('QuizQuestionImageStore.persistBytes'), isTrue);
+      // 确认它确实在学习链路里（而不是别处调用）
+      final fnIdx = src.indexOf('static Future<void> _maybeLearnFromCapture');
+      expect(fnIdx, greaterThan(0));
+      expect(callIdx, greaterThan(fnIdx),
+          reason: '补图调用必须位于学习链路内');
+
+      // 落盘：同样锚定语句本身，但**必须从 callIdx 之后开始找** ——
+      // 文件里 `QuizQuestionImageStore.persistBytes` 有不止一处
+      // （手动上传题图那条路径也有），裸 indexOf 会命中更早的那处。
+      final persistIdx = src.indexOf(
+        'QuizQuestionImageStore.persistBytes',
+        callIdx,
+      );
+      expect(persistIdx, greaterThan(callIdx),
+          reason: '先截图再落盘（从截图处往后找，别命中别处的同名调用）');
     });
 
     test('截图前先做轻量判断，不给每道题都截', () {

@@ -1431,9 +1431,26 @@ class QuizPluginEntry {
       final engine =
           _engineForAutoSearch ??= QuizEngine(config: await loadConfig());
       final result = await engine.search(trimmed, probeOptions: probeOptions);
+      // ⚠️ 2026-12-04（459 修 Bug 5）：**不把 refusedAnswers 混进来**。
+      //
+      // 旧实现：
+      //   {...result.answers, ...result.refusedAnswers}
+      // 但 `refusedAnswers` 是**题库自相矛盾的互斥候选**——它正是
+      // 「题库无法定论」的证据，不是"题库答案"。
+      // 混进来会恒使 `distinct.length > 1` ⇒ 一律 reject。
+      //
+      // 对标志图题（225 个互斥答案）碰巧结论相同（本来就该 reject），
+      // 但语义错了：这类题应当由「refused ⇒ 单独判 reject」处理，
+      // 而不是靠"答案集合恰好大于 1"蒙对。
+      //
+      // 现在：只取 `result.answers`（引擎认为可采信的候选）。
+      // `result.refused` 为真时直接返回空集合 —— 让 decide 走
+      // needsConfirm（新题语义），而不是误判成"题库有互斥答案"。
+      if (result.refused && result.answers.isEmpty) {
+        return const [];
+      }
       final answers = <String>{
         ...result.answers.map((a) => a.correctAnswer),
-        ...result.refusedAnswers.map((a) => a.correctAnswer),
       };
       return answers
           .map((a) => QuizBankTextNormalizer.normalizeOption(a))
@@ -1530,8 +1547,18 @@ class QuizPluginEntry {
                 : question,
             probeOptions: options,
           );
+          // ⚠️ 2026-12-04（459 修 Bug 3）：先把 AI 的字母答案映射成选项正文。
+          //
+          // AI 常回裸字母（"A"），而 `decide` 拿它跟题库的**选项正文**比
+          // （"3分"）⇒ 归一化后 "a" vs "3分" 仍不等 ⇒ 误判 reject。
+          // `resolveAnswerText` 正是干这个的（字母 → 选项正文），
+          // 映射不出来时退回原值，让 decide 按原文比对。
+          final aiAnswerText = QuizLearnRecorder.resolveAnswerText(
+            ai.text,
+            options,
+          ).trim();
           final verdict = VisionAnswerAdoption.decide(
-            visionAnswer: ai.text,
+            visionAnswer: aiAnswerText.isEmpty ? ai.text : aiAnswerText,
             visionConfidence: ai.confidence,
             bankAnswers: engineResult,
           );
@@ -1552,11 +1579,22 @@ class QuizPluginEntry {
           //
           // 这正是用户「我答了很多新题了，为啥子还是两道」的最后一环：
           // 454 的闸门判对了（日志会写 needsConfirm），但判完就把结果扔了。
+          //
+          // ⚠️ 2026-12-04（459 修）：入库值必须用**映射后的正文**，不能用 ai.text。
+          //
+          // AI 常回裸字母 "A"，而 `record()` 里：
+          //   final ans = resolveAnswerText(rawAnswer, opts);
+          //   final matchedOption = opts.firstWhere((o) => _sameOption(o, ans), ...)
+          // 传 "A" 进去时 resolveAnswerText 会再映射一次（能救回来），
+          // 但若 AI 回的是 "A. 3分" 这种带前缀形态，映射结果不稳；
+          // 而传映射好的正文（"3分"）是确定的。用确定的那个。
+          final adoptedText =
+              aiAnswerText.isEmpty ? ai.text : aiAnswerText;
           if (verdict == VisionAnswerVerdict.adopt) {
-            adoptedAnswer = ai.text;
+            adoptedAnswer = adoptedText;
           } else if (verdict == VisionAnswerVerdict.needsConfirm) {
             // 新题：题库没有可交叉验证的答案，只进待确认，不静默写。
-            adoptedAnswer = ai.text;
+            adoptedAnswer = adoptedText;
             adoptNeedsConfirm = true;
           }
         }
