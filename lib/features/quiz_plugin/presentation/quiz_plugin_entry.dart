@@ -369,7 +369,67 @@ class QuizPluginEntry {
             );
       final result = await coordinator.pushItems([toPush]);
       // 任何一类"服务端已收"都算成功（含 merged = 云端已有同题）
-      return result.submitted + result.pending + result.merged > 0;
+      final accepted = result.submitted + result.pending + result.merged > 0;
+      // ⚠️ 2026-12-04（458 修 Bug 4）：推送成功后回写本地 syncStatus。
+      //
+      // 旧代码只发数据、不改本地状态 —— 本地条目仍是 local_only，
+      // 下次云端同步会把它当"本地新题"再推一遍，服务端产生重复投稿。
+      //
+      // 口径：merged 说明云端已有同题 ⇒ 标 published；
+      //       其余（服务端已收但待审核）⇒ pending_review。
+      // 失败不改状态：留 local_only 让用户能重试。
+      if (accepted) {
+        try {
+          final nextStatus = result.merged > 0
+              ? QuizSyncStatus.published
+              : QuizSyncStatus.pendingReview;
+          await QuizBankStorage.upsertItem(
+            QuizBankItem(
+              id: toPush.id,
+              question: toPush.question,
+              type: toPush.type,
+              options: toPush.options,
+              correctAnswer: toPush.correctAnswer,
+              analysis: toPush.analysis,
+              source: toPush.source,
+              createdAt: toPush.createdAt,
+              imageUrl: toPush.imageUrl,
+              imageSha256: toPush.imageSha256,
+              imagePerceptualHash: toPush.imagePerceptualHash,
+              imageRegionHash: toPush.imageRegionHash,
+              imageVisualFingerprint: toPush.imageVisualFingerprint,
+              imageEmbedding: toPush.imageEmbedding,
+              category: toPush.category,
+              origin: toPush.origin,
+              syncStatus: nextStatus,
+              lastSubmitAt: DateTime.now(),
+              lastSubmitError: '',
+              remoteSubmissionId: toPush.remoteSubmissionId,
+              isNewRule: toPush.isNewRule,
+            ),
+          );
+          QuizDiag.log(
+            QuizDiagStage.result,
+            '学习结果已推送并回写本地状态',
+            fields: {
+              'qid': questionId,
+              'status': nextStatus,
+              'submitted': result.submitted,
+              'pending': result.pending,
+              'merged': result.merged,
+            },
+            level: LogLevel.info,
+          );
+        } catch (e) {
+          // 回写失败不影响"已推送"这个事实，但要留痕
+          QuizDiag.warn(
+            QuizDiagStage.result,
+            '推送成功但回写本地状态失败',
+            fields: {'qid': questionId, 'err': e.toString().split('\n').first},
+          );
+        }
+      }
+      return accepted;
     } catch (e) {
       QuizDiag.log(
         QuizDiagStage.result,

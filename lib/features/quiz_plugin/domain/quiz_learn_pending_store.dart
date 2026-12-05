@@ -17,6 +17,7 @@ import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import './quiz_diag.dart';
 import './quiz_learn_recorder.dart';
 
 /// 一条待推送记录。
@@ -134,9 +135,25 @@ class QuizLearnPendingStore {
 
   static Future<void> _save(List<QuizLearnPendingEntry> list) async {
     final prefs = await SharedPreferences.getInstance();
-    final trimmed = list.length > maxEntries
-        ? list.sublist(list.length - maxEntries)
-        : list;
+    final over = list.length > maxEntries;
+    final trimmed =
+        over ? list.sublist(list.length - maxEntries) : list;
+    // ⚠️ 2026-12-04（458 修 Bug 5）：超限丢弃必须留痕。
+    //
+    // 旧代码静默 `sublist` —— 用户长期不处理待确认时，
+    // 最旧的学习结果被无声砍掉，他永远不知道丢了什么。
+    // 这里只打日志（不弹窗）：丢弃是设计好的兜底，不是错误。
+    if (over) {
+      QuizDiag.log(
+        QuizDiagStage.result,
+        '待确认队列超限，已丢弃最旧记录',
+        fields: {
+          'dropped': list.length - maxEntries,
+          'kept': maxEntries,
+        },
+        level: LogLevel.warn,
+      );
+    }
     await prefs.setString(
       _key,
       jsonEncode(trimmed.map((e) => e.toJson()).toList()),
@@ -168,6 +185,21 @@ class QuizLearnPendingStore {
     final idx = list.indexWhere((e) => e.questionId == questionId);
     if (idx < 0) return;
     list[idx] = list[idx].copyWith(queued: false, lastError: error);
+    await _save(list);
+  }
+
+  /// 记录推送失败：**只写错误，不动 `queued`**。
+  ///
+  /// ⚠️ 2026-12-04（458 修 Bug 3）：之前调用方无论成败都走 [markPushed]，
+  /// 把 `queued` 置 false ⇒ 失败项从列表消失（列表只显示 queued=true），
+  /// 用户以为推上去了、错误信息也永远看不到。
+  ///
+  /// 失败必须保留在队列里：既让用户能重试，也让错误可见。
+  static Future<void> markFailed(String questionId, {String error = ''}) async {
+    final list = List<QuizLearnPendingEntry>.from(await load());
+    final idx = list.indexWhere((e) => e.questionId == questionId);
+    if (idx < 0) return;
+    list[idx] = list[idx].copyWith(queued: true, lastError: error);
     await _save(list);
   }
 

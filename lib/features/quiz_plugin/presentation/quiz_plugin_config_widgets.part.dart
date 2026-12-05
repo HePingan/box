@@ -1505,14 +1505,33 @@ class _LearnPendingListState extends State<_LearnPendingList> {
     setState(() => _busy = true);
     try {
       final ok = await QuizPluginEntry.pushLearnedItem(e.questionId);
-      await QuizLearnPendingStore.markPushed(
-        e.questionId,
-        error: ok ? '' : '推送失败，稍后重试',
-      );
-      if (mounted && ok) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('已推送到服务端')),
+      // ⚠️ 2026-12-04（458 修 Bug 3）：**失败不能 markPushed**。
+      //
+      // 旧代码无论成败都调 `markPushed(..., error: ok ? '' : '推送失败，稍后重试')`，
+      // 而 `markPushed` 会把 `queued` 置 false ⇒ 这条记录从列表里消失
+      // （本列表只显示 `queued == true`）。
+      // 用户看到的是"点了一下，题没了"，实际上压根没推上去；
+      // 错误信息虽然存进了 `lastError`，但列表筛掉了这条，**永远看不到**。
+      //
+      // 正确语义：成功才消费队列项；失败保留在队列里，并把错误显示在卡片上。
+      if (ok) {
+        await QuizLearnPendingStore.markPushed(e.questionId);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('已推送到服务端')),
+          );
+        }
+      } else {
+        // 只记错误，不动 queued —— 用户能重试，也能看到为什么失败
+        await QuizLearnPendingStore.markFailed(
+          e.questionId,
+          error: '推送失败，可重试',
         );
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('推送失败，已保留在待确认列表，可重试')),
+          );
+        }
       }
     } finally {
       if (mounted) setState(() => _busy = false);

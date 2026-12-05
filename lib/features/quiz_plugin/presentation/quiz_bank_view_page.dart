@@ -160,10 +160,32 @@ class _QuizBankViewPageState extends State<QuizBankViewPage>
     final status = await _cloudPull.loadStatus();
     // ⚠️ 2026-12-04（456）：同时读待确认队列，供「待确认」筛选器用。
     // 失败不能影响题库页（它只是个附加维度）：异常时保持空集合。
+    // ⚠️ 2026-12-04（458 修）：只算 `queued == true`，与设置页口径一致。
+    //
+    // 456 写的是读全部记录 —— 但 `markPushed()` 只把 `queued` 置 false，
+    // **记录本身还留在队列里**（设计上保留供 UI 显示"刚推上去了"）。
+    // 于是题库页角标把已推送/已丢弃的也算进去，出现
+    // 「题库页 15 / 设置页 2」这种对不上的数字。
+    //
+    // 用户报障原话是"还是两道" —— 两个地方数字不一致，他根本无法判断效果。
     Set<String> pendingIds = const {};
     try {
+      // ⚠️ 2026-12-04（458 修）：顺手清理过期记录。
+      //
+      // `prune()` 早就定义好了，但**从来没人调用** —— 队列只增不减，
+      // 直到撞上 `maxEntries = 300` 才开始静默丢最旧的。
+      // 而 `markPushed()` 保留记录的注释写的是"供 UI 显示刚推上去了"，
+      // 却没设过期时间，等于永久留存。
+      //
+      // 放这里而不是单独定时任务：题库页是用户最常打开的地方，
+      // 打开即清理，代价只有一次 SharedPreferences 读写。
+      // 失败不影响主流程（prune 内部已 try/catch）。
+      await QuizLearnPendingStore.prune();
       final pending = await QuizLearnPendingStore.load();
-      pendingIds = pending.map((e) => e.questionId).toSet();
+      pendingIds = pending
+          .where((e) => e.queued)
+          .map((e) => e.questionId)
+          .toSet();
     } catch (_) {
       pendingIds = const {};
     }
