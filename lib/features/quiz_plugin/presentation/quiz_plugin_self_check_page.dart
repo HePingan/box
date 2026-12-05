@@ -275,6 +275,18 @@ class _QuizPluginSelfCheckPageState extends State<QuizPluginSelfCheckPage> {
     QuizVisionServerConfig? serverConfig;
     try {
       final config = await QuizPluginEntry.loadConfig();
+      // ⚠️ 2026-12-05（460）：**这个开关以前在自检页完全不可见**。
+      //
+      // `_maybeLearnFromCapture` 第一行 `if (!config.learnOnWrong) return;`
+      // 是静默的，而它是 `QuizLearnRecorder.record` 全项目唯一调用点 ——
+      // 关着 = 自动学习这个功能整个不存在，但界面上没有任何地方显示它，
+      // 用户只能看到「新题永远不涨」并归因到 AI 或题库。
+      //
+      // 实测默认值就是 false（quiz_config.dart:46），所以这是**新装必踩**。
+      final learnOn = config.learnOnWrong;
+      status['自动学习（答错记录）'] = learnOn
+          ? '已开启'
+          : '未开启 ⛔ 新题不会入库（设置 → 答题助手 → 答错时自动记录）';
       final endpoint = await _resolver.peek(config);
       serverConfig = await _serverConfigClient.fetch(endpoint);
       status['后台生效模型'] = serverConfig?.describeModel() ?? '查不到（未登录/无设备令牌/网络不通）';

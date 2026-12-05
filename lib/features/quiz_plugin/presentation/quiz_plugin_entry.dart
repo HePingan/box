@@ -1502,7 +1502,29 @@ class QuizPluginEntry {
       // ⚠️ 这里不能缓存配置：用户在设置页改了开关应立即生效，
       // 缓存反而会出现「开了但没生效」的假象（历史踩过）。
       final config = await loadConfig();
-      if (!config.learnOnWrong) return;
+      // ⚠️ 2026-12-05（460）：**这一行以前是静默 return，是本轮最大的坑**。
+      //
+      // 真机日志（16:51）里读屏连续成功三次（answer=A / B），题库 3698 题
+      // 一条都没涨，而日志里**完全看不到学习链路说过一句话** ——
+      // 因为 `learnOnWrong` 默认 false，这里第一行就把整条链路掐掉了。
+      //
+      // `QuizLearnRecorder.record` 全项目只有这一个调用点，
+      // 关掉它等于「自动学习」这个功能完全不存在，且用户无从察觉：
+      // 自检页从头到尾没有一行显示这个开关。
+      //
+      // 教训：**链路的第一个分叉点必须留痕**。静默 return 会让
+      // "没触发 / 被拦下 / 逻辑写错" 三种完全不同的故障看起来一模一样。
+      if (!config.learnOnWrong) {
+        QuizDiag.log(
+          QuizDiagStage.result,
+          '学习跳过：未开启「答错自动记录」',
+          fields: {
+            'fp': _questionFingerprint(question),
+            'hint': '设置 → 答题助手 → 答错时自动记录',
+          },
+        );
+        return;
+      }
       if (question.trim().isEmpty) return;
       if (rawText.trim().isEmpty) {
         // 老版本原生不传 raw：说明这次捕获拿不到「答案：」「您选择」，
@@ -1518,7 +1540,33 @@ class QuizPluginEntry {
 
       // 卷面选项：从已解析的题干里再抽一次（捕获 payload 已含选项）
       final parsed = OcrQuizParser.parse(question);
-      final options = parsed.options;
+      // ⚠️ 2026-12-05（460）：**卷面抽不到选项时，必须借 AI 返回的选项**。
+      //
+      // 真机日志（16:51）里每一行都是：
+      //   PARSE parsed rawLines=1 ... opts=0 answer=(空) sawOpt=false
+      //
+      // 考卷/考试模式下选项是画在 Canvas 上的，无障碍层读不到 ⇒
+      // `parsed.options` 为空 ⇒ `resolveAnswerText('A', [])` 无从映射
+      // ⇒ AI 回的裸字母 "A" 原样进库（或直接 reject）。
+      //
+      // 459 修「字母要先映射成选项正文」时假设了 options 非空，
+      // 这个假设在考试模式下不成立 —— 所以那个修复实际没生效。
+      //
+      // AI 的 options 是视觉模型看图读出来的，比无障碍层可靠得多，
+      // 而且 `_visionResultToQuizResult` 已经解析好放在 `answers[0].options`。
+      final visionOptions = visionResult?.answers.isNotEmpty == true
+          ? visionResult!.answers.first.options
+          : const <String>[];
+      final options = parsed.options.isNotEmpty
+          ? parsed.options
+          : visionOptions;
+      if (parsed.options.isEmpty && visionOptions.isNotEmpty) {
+        QuizDiag.log(
+          QuizDiagStage.result,
+          '学习：卷面选项为空，改用 AI 视觉选项',
+          fields: {'n': '${visionOptions.length}'},
+        );
+      }
       var readback = QuizAnswerReadbackParser.parse(
         rawText,
         options: options,
