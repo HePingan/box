@@ -125,7 +125,7 @@ void main() {
   });
 
   group('★ 标题栏宽度物理矛盾（记录事实，防有人"调宽窗口"了事）', () {
-    test('5 键需求 233dp > 62% 窗宽的可用宽度 ⇒ 收拢必然触发', () {
+    test('5 键需求 233dp > 62% 窗宽的可用宽度 ⇒ 横滑是必经路径（方案 A 不收拢）', () {
       // 常见机型屏宽 dp：360 / 411 / 305
       // 62% 窗宽后减内边距（24dp）：
       const required = 233; // TITLE_BAR_REQUIRED_DP
@@ -134,19 +134,22 @@ void main() {
         final usable = screenDp * 0.62 - padding;
         expect(usable, lessThan(required.toDouble()),
             reason: '屏宽 ${screenDp}dp 时可用 ${usable.toStringAsFixed(0)}dp '
-                '仍不足 $required dp —— 所以收拢是必经路径，'
-                '放不下不是偶发，而是所有机型的常态');
+                '仍不足 $required dp —— 所以 5 键常驻后必须靠横滑取用，'
+                '放不下不是偶发，而是所有机型的常态。'
+                '（注：实现已改为方案 A 绝不收拢，不再有收拢分支；'
+                '此处仅锁宽度矛盾这个物理事实。）');
       }
     });
 
-    test('收拢后三键 94dp 放得下（否则等于没有可用布局）', () {
+    test('三键 94dp 在任何机型都放得下（横滑兜底的前提）', () {
       const highFreq = 94; // TITLE_BAR_HIGH_FREQ_DP
       const padding = 24;
       for (final screenDp in [360.0, 411.0, 305.0]) {
         final usable = screenDp * 0.62 - padding;
         expect(usable, greaterThan(highFreq.toDouble()),
             reason: '屏宽 ${screenDp}dp 时可用 ${usable.toStringAsFixed(0)}dp '
-                '必须能放下 ⋯+AI+眼睛 三键，否则用户什么都点不到');
+                '必须能放下⋯+AI+眼睛 三键；方案 A 下这条用于证明'
+                '「至少前三个核心键无需滑动即可点到」');
       }
     });
   });

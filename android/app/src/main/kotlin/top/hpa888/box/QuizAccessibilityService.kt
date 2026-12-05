@@ -2403,16 +2403,16 @@ class QuizAccessibilityService : AccessibilityService() {
      * 为什么需要它：横滑是隐式手势，用户不会主动尝试（这正是方案 B 当初的动机）。
      * 用「右缘半个按钮」这种可见暗示代替「把按钮藏进 ⋯」，两个目标就不再冲突。
      */
-    private fun updateScrollAffordance(view: View) {
+    private fun updateScrollAffordance(view: View, attempt: Int = 0) {
         val scroll = view.findViewById<android.widget.HorizontalScrollView>(
             R.id.title_actions_scroll,
         ) ?: return
         val child = scroll.getChildAt(0) ?: return
-        val overflow = child.width - scroll.width
-        val hint = view.findViewById<View>(R.id.title_scroll_hint)
-        hint?.visibility = if (overflow > 0) View.VISIBLE else View.GONE
+        val hint = view.findViewById<View>(R.id.title_scroll_hint) ?: return
 
         // 滑动时同步遮罩：滑到最右就不该再提示"右边还有"。
+        // 2026-12-05（461）：监听器必须无条件装上 —— 原先它写在退避 return 之后，
+        // 首帧未测量完就会跳过去，导致「提醒永不消失」。重复设置是幂等的。
         scroll.setOnScrollChangeListener(
             object : android.view.View.OnScrollChangeListener {
                 override fun onScrollChange(
@@ -2422,11 +2422,25 @@ class QuizAccessibilityService : AccessibilityService() {
                     oldScrollX: Int,
                     oldScrollY: Int,
                 ) {
+                    if (scroll.width <= 0 || child.width <= 0) return
                     val remain = child.width - scroll.width - scrollX
-                    hint?.visibility = if (remain > 0) View.VISIBLE else View.GONE
+                    hint.visibility = if (remain > 0) View.VISIBLE else View.GONE
                 }
             },
         )
+
+        // 2026-12-05（461）：本函数只在 view.post{} 与缩放手势抬起时被调用，
+        // 首帧常常还没测量完（两个宽度都是 0），相减得 overflow = 0 ⇒ 提示被
+        // 误判成「不溢出」，此后再也不会重算。未测量完就退避重试，最多 5 帧。
+        if (scroll.width <= 0 || child.width <= 0) {
+            if (attempt < 5) {
+                scroll.post { updateScrollAffordance(view, attempt + 1) }
+            }
+            return
+        }
+
+        val overflow = child.width - scroll.width
+        hint.visibility = if (overflow > 0) View.VISIBLE else View.GONE
     }
 
     /**
@@ -3048,6 +3062,10 @@ class QuizAccessibilityService : AccessibilityService() {
                 } else {
                     saveExamSize(params.width, params.height)
                 }
+                // 2026-12-05（461）：缩放改变了窗宽，溢出与否跟着变。
+                // 原来只在 view.post{} 里算一次，缩窄后提示不出现、拉宽后提示残留，
+                // 用户看到的就是「按钮显示不全又没有任何提示」。抬起手指重算一次。
+                updateScrollAffordance(view)
                 false
             }
             else -> false

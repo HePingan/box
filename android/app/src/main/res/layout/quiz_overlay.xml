@@ -73,12 +73,23 @@
 
             <!-- ===== 右侧：可横向滑动的按钮区 =====
                  scrollbars=none：标题栏只有 36dp 高，滚动条会压住按钮。
-                 overScrollMode=never：避免滑到尽头出现光晕，干扰浮层观感。 -->
-            <HorizontalScrollView
-                android:id="@+id/title_actions_scroll"
+                 overScrollMode=never：避免滑到尽头出现光晕，干扰浮层观感。
+
+                 2026-12-05（461）：外面包一层 FrameLayout 只为让下面那条溢出提示
+                 变成「覆盖层」而不是「占位兄弟」。原先 hint 是 title_bar 的直接
+                 子节点，VISIBLE 时会从 ScrollView 手里抢走 10~14dp —— 越提示
+                 按钮被切得越多（392dp 屏：缺口 2dp → 16dp），提示本身在制造问题。
+                 包一层后 hint 浮在按钮之上，零宽代价。 -->
+            <FrameLayout
+                android:id="@+id/title_actions_wrap"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
-                android:layout_weight="1"
+                android:layout_weight="1">
+
+            <HorizontalScrollView
+                android:id="@+id/title_actions_scroll"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
                 android:scrollbars="none"
                 android:overScrollMode="never"
                 android:fillViewport="false"
@@ -218,15 +229,24 @@
                  改回全部常驻后，横滑成为唯一取用方式，但它是**隐式手势**，
                  用户不会主动试。这条窄渐变条用来"露馅"：
                    · 有溢出时可见，滑到最右自动消失；
-                   · 纯装饰，不接收触摸（不挡手势）。 -->
+                   · 纯装饰，不接收触摸（不挡手势）。
+
+                 2026-12-05（461）：从「占位兄弟」改为「右缘覆盖层」。
+                 原先它和 ScrollView 平级，VISIBLE 时要抢 10dp 宽度，等于越提示
+                 按钮被切得越多（392dp 屏缺口 2dp → 16dp）。移进 FrameLayout 后
+                 layout_gravity=end 浮在按钮之上，宽度代价归零，所以能从 10dp
+                 加宽到 14dp、从 #33 提到 #66 —— 提示终于看得见，且不再反噬。 -->
             <View
                 android:id="@+id/title_scroll_hint"
-                android:layout_width="10dp"
+                android:layout_width="14dp"
                 android:layout_height="match_parent"
-                android:background="#33FFFFFF"
+                android:layout_gravity="end"
+                android:background="#66FFFFFF"
                 android:clickable="false"
                 android:focusable="false"
-                android:visibility="gone" />
+                android:visibility="gone"
+                android:importantForAccessibility="no" />
+            </FrameLayout><!-- /title_actions_wrap -->
         </LinearLayout>
 
         <!-- 状态行：已并入标题栏胶囊（2026-09-13 第二轮优化）。
