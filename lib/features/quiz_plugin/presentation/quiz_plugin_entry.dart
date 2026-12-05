@@ -1501,26 +1501,49 @@ class QuizPluginEntry {
           }
         }
       }
-      // 用 AI 答案构造"虚拟回读"。
+      // 用 AI 答案补全 correctText。
       //
-      // verdict 的选择决定 record() 走哪条路，是整个链路的开关：
-      //   · adopt（题库已有，答案经交叉验证一致）
-      //       ⇒ correct：语义就是"答案已知且可信"。record() 会因为
-      //         「答对且题库已有」走 alreadyKnown 早退 —— 这是对的，
-      //         题库已经有这题了，不需要再确认一遍。
-      //   · needsConfirm（新题，无交叉验证）
-      //       ⇒ **unknown**：绝不能置 correct！置 correct 会撞上
-      //         record() 第 279 行 `!isWrong && !allowWhenNotWrong` 直接
-      //         跳过（用户默认没开 learnFromAnswerOnly），新题又收不进来。
-      //         而 unknown + 下面 allowWhenNotWrong=true 正好走通
-      //         「见答案即入库 → 题库没有 → newQuestion → 进待确认」。
+      // ⚠️ 2026-12-04（457，方案 B）：**只替换正确答案，不动 verdict/chosenText**。
+      //
+      // 旧实现（455）是整块重建：
+      //   QuizAnswerReadback(verdict: adoptNeedsConfirm ? unknown : correct,
+      //                      correctText: adoptedAnswer, chosenText: '')
+      // 两个后果：
+      //   1. `chosenText` 恒空 —— 非考试模式下用户「您选 B」这条最可靠的
+      //      答错信号被丢掉，答错的知识点无从记录。
+      //   2. `verdict` 被改写 —— 用户明明答错了（卷面有「回答错误」），
+      //      这里置成 correct/unknown，`record()` 就走不到「改答案」分支，
+      //      修错题库最关键的那条路断了。
+      //
+      // 正确语义：AI 答案只负责**填 correctText 这个空**，
+      // 其余字段（verdict / chosenLetter / chosenText / evidence）全部沿用
+      // 卷面解析结果 —— 那是比 AI 更可靠的信号（用户真的点了哪个选项）。
+      //
+      // 只有一种情况需要把 verdict 从 unknown 提升：
+      //   卷面读不到答案（考试模式）且 AI 判定可采信 ⇒ 否则 record() 会因
+      //   verdict=unknown 拒绝入库，AI 答案白算。
       if (adoptedAnswer != null) {
+        // adoptNeedsConfirm：新题，无交叉验证 ⇒ 保持 unknown（走"见答案即入库"）
+        // 其余：卷面本来有答案 ⇒ 保留原 verdict（可能是 wrong，必须保留！）
+        final keepOriginalVerdict =
+            !adoptNeedsConfirm && readback.isKnown;
         readback = QuizAnswerReadback(
-          verdict: adoptNeedsConfirm
-              ? QuizAnswerVerdict.unknown
-              : QuizAnswerVerdict.correct,
+          verdict: keepOriginalVerdict ? readback.verdict : (adoptNeedsConfirm ? QuizAnswerVerdict.unknown : QuizAnswerVerdict.correct),
           correctText: adoptedAnswer,
-          chosenText: '',
+          // ⚠️ 关键：保留用户选择，答错信号不能丢
+          chosenLetter: readback.chosenLetter,
+          chosenText: readback.chosenText,
+          evidence: readback.evidence,
+        );
+        QuizDiag.log(
+          QuizDiagStage.result,
+          'AI 答案补全 correctText（保留卷面 verdict/chosen）',
+          fields: {
+            'verdict': readback.verdict.name,
+            'kept': keepOriginalVerdict,
+            'chosen': QuizDiag.snip(readback.chosenText),
+          },
+          level: LogLevel.info,
         );
       }
 
@@ -2100,6 +2123,20 @@ class QuizPluginEntry {
           question: ocrResult.question.isEmpty ? captured : ocrResult.question,
           config: config,
         );
+        // ⚠️ 2026-12-04（457 修 Bug 2）：OCR 搜到题后也要走学习入库。
+        //
+        // 旧代码这里直接 `return` —— 和 454 的毛病一模一样：
+        // 只有「本地命中」和「AI 成功」两条路接了学习，
+        // **OCR 成功这条漏了**，于是走 OCR 的用户永远学不到东西。
+        //
+        // 传 visionResult: ocrResult 的理由和 AI 分支相同：
+        // 考试模式卷面没有「答案：」行，需要靠这个结果补 correctText。
+        // OCR 结果同样是「外部识别出的答案」，走同一个交叉验证闸门。
+        await _maybeLearnFromCapture(
+          captured,
+          rawForLearning,
+          visionResult: ocrResult,
+        );
         return;
       }
       if (!config.accessibilityCapture) {
@@ -2133,11 +2170,21 @@ class QuizPluginEntry {
     // 现在：只要本题**不是题库里已有答案的题**（即本地没命中，或命中的是
     // 拒绝作答的爆炸题/互斥题），冷却窗口内也允许重跑 AI。
     // 代价可控 —— 这类题本来就必须问 AI 才能答，不存在"白问"。
+    // ⚠️ 2026-12-04（457 修 Bug 1）：`textPathResult == null` 不能推断"题库没有"。
+    //
+    // 456 写的是 `!bankHasAnswer`，而 `bankHasAnswer = textPathResult?.isSuccess ?? false`。
+    // `textPathResult` 只在 `if (!fromOcr)` 分支里赋值 ⇒ **fromOcr=true 时它恒为 null**
+    // ⇒ `!bankHasAnswer` 恒为 true ⇒ 冷却被整个关掉，OCR 链路每拍都调付费 AI。
+    // 456 注释里写"有本地答案的题仍走 10s 冷却"——在 OCR 路径下那句话是假的。
+    //
+    // 正确语义：只有**确实查过文本库且没查到**才能推断"题库没有"。
+    // OCR 路径没查过文本库，不能据此豁免冷却。
+    final textBankQueried = !fromOcr;
     final bankHasAnswer = textPathResult?.isSuccess ?? false;
     final bypassRepeatCooldown =
         (textPathResult?.stemExplosion ?? false) ||
         (textPathResult?.refused ?? false) ||
-        !bankHasAnswer;
+        (textBankQueried && !bankHasAnswer);
     final visionResult = await _tryVisionFallback(
       config,
       _engineForAutoSearch ??= QuizEngine(config: config),
@@ -2149,8 +2196,24 @@ class QuizPluginEntry {
       bypassRepeatCooldown: bypassRepeatCooldown,
     );
     if (visionResult != null && visionResult.isSuccess) {
-      // 同一道题的读屏答案不允许被「期间又抓了一屏」否掉。
-      if (!_acceptVisionResult(currentGeneration, fingerprint)) return;
+      // ⚠️ 2026-12-04（457 修 Bug 3）：换题丢弃上屏，但**答案已经算出来了，
+      // 不能连学习也一起扔**。
+      //
+      // 旧代码：`if (!_acceptVisionResult(...)) return;` —— 直接 return，
+      // 下面的 `_maybeLearnFromCapture(visionResult: ...)` 永远走不到。
+      // 用户翻页快时（考试模式常见），AI 答案算完这题已经翻过去了，
+      // 于是「付了钱的答案」既不上屏也不入库，纯浪费。
+      //
+      // 正确做法：先学习（学习是按 captured 题干入库的，不依赖当前屏），
+      // 再决定要不要上屏。
+      if (!_acceptVisionResult(currentGeneration, fingerprint)) {
+        await _maybeLearnFromCapture(
+          captured,
+          rawForLearning,
+          visionResult: visionResult,
+        );
+        return;
+      }
       final source = _sourceForResult(visionResult);
       if (!_searchPolicy.canReplaceWith(source, stem: fingerprint)) {
         QuizDiag.warn(QuizDiagStage.result, '丢弃：读屏结果被来源排名拦下',

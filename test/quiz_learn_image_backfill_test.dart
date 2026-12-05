@@ -80,8 +80,15 @@ void main() {
       final src = _read(_entry);
       final idx = src.indexOf('static Future<void> _maybeLearnFromCapture');
       expect(idx, greaterThan(0));
-      final block = src.substring(idx, (idx + 4500).clamp(0, src.length));
-      expect(block.contains('captureImageRegionScreenshot'), isTrue);
+      // ⚠️ 2026-12-04（457）：原来断言 `captureImageRegionScreenshot`，
+      // 但 2026-12-03 就已经改成 `captureQuestionImageForLearning` 了
+      // （老入口依赖手动框选的题图区域，没框选就返回 null ⇒ 补图长期静默失败）。
+      // 旧断言能过，纯靠注释里还残留着旧名字 —— 注释一清就露馅。
+      // 现在断言真实入口。
+      final block = src.substring(idx, (idx + 6000).clamp(0, src.length));
+      expect(block.contains('captureQuestionImageForLearning'), isTrue,
+          reason: '★ 这才是当前真实的补图入口；'
+              'captureImageRegionScreenshot 依赖手动框选，早就不用了');
       expect(block.contains('QuizQuestionImageStore.persistBytes'), isTrue);
     });
 
