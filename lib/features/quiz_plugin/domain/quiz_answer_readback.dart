@@ -128,9 +128,19 @@ class QuizAnswerReadbackParser {
   ///   · 第二版要求必须命中实词，但词表里只有「选择/已选/选了/作答」，
   ///     而真机是「您**选**」—— 单个"选"字不在表里 ⇒ 仍匹配失败。
   /// 现在把"选"补进词表，且长词排前面避免被短词截断。
+  /// ⚠️ 2026-12-05：旧版整条正则只用 `$`（行尾）锚定，只能剥**尾部**的作答标记。
+  /// 真机卷面是「答案 A 您选择 C」—— 作答标记在**中间**，字母 C 后面还有尾巴，
+  /// 于是 `A 您选择 C` 原封不动成了 `correctText`，脏串一路流到下游。
+  ///
+  /// 修法：中间态的那一支把**作答字母本身也一起剥掉**（`\s*[A-Ha-h]\b`，
+  /// 不再是 lookahead）。因为「您选择 C」整段都是作答信息，C 属于用户的选择，
+  /// 绝不能留在答案段里 —— 留着就得靠下游「取首字母」猜，猜错就是事故。
+  /// 剥干净后 `答案 A 您选择 C` → `答案 A`，答案段只剩 A，无需任何猜测。
   static final _choiceMarkerTail = RegExp(
-    r'\s*(?:您|你|我)\s*(?:选择|已选择|已选|选了|选的|作答|选|答)\s*[:：]?\s*$'
-    r'|\s*(?:已选择|已选|选了|作答)\s*[:：]?\s*$',
+    r'\s*[（(]?\s*(?:您|你|我)\s*(?:选择|已选择|已选|选了|选的|作答|选|答)\s*[:：]?\s*[A-Ha-h]\b\s*[）)]?'
+    r'|\s*[（(]?\s*(?:已选择|已选|选了|作答)\s*[:：]?\s*[A-Ha-h]\b\s*[）)]?'
+    r'|\s*[（(]?\s*(?:您|你|我)\s*(?:选择|已选择|已选|选了|选的|作答|选|答)\s*[:：]?\s*[）)]?\s*$'
+    r'|\s*[（(]?\s*(?:已选择|已选|选了|作答)\s*[:：]?\s*[）)]?\s*$',
   );
 
   /// 「答案：20元以上200元以下 解析：…」拆出答案正文。
@@ -222,6 +232,25 @@ class QuizAnswerReadbackParser {
 
     // ---------- 4) 比对「选了什么」与「正确答案」 ----------
     if (correctText.isNotEmpty) {
+      // 4-预判. 歧义拦截（⚠️ 2026-12-05 新增）。
+      //
+      // 卷面判分行真实样貌是「答案 A 您选择 C」：这里同时含有 A 与 C 两个字母。
+      // 单看 `_extractAnswerLetter` 取首个字母 ⇒ A（对的），但如果正则没剥干净
+      // （旧版 `_choiceMarkerTail` 只锚 $，中间态漏剥），串里就同时留着两个字母，
+      // 下游任何「取最后一个字母」的实现都会取到 C —— 那是用户选的，不是答案。
+      // 判据很简单：**同一段答案文本里出现 ≥2 个互不相同的字母，就别猜。**
+      // 无法判定对错时绝不写入题库（见项目长期约束）。
+      final letters = _answerLettersIn(correctText);
+      if (letters.length > 1) {
+        return QuizAnswerReadback(
+          verdict: QuizAnswerVerdict.unknown,
+          chosenLetter: chosenLetter,
+          chosenText: chosenText,
+          correctText: correctText,
+          evidence: 'ambiguous-letters:$letters',
+        );
+      }
+
       // 4a. 卷面答案是字母（「答案：B」）+ 我们有作答字母
       final ansLetter = _extractAnswerLetter(correctText);
       if (ansLetter != null && chosenLetter != null) {
@@ -263,6 +292,23 @@ class QuizAnswerReadbackParser {
   static String? _extractAnswerLetter(String s) {
     final m = RegExp(r'^\s*([A-Ha-h])(?![A-Za-z])').firstMatch(s);
     return m?.group(1)?.toUpperCase();
+  }
+
+  /// 抽出一段文本里出现的全部**不同**选项字母（大写、去重、保序）。
+  ///
+  /// 只认「独立的 A-H 字母」：前后都不能紧贴其他英文字母，避免把
+  /// 「ABS」「Confidence」这种词里的字母误当选项。
+  ///
+  /// ⚠️ 前置判据必须用 `(?<![A-Za-z])` 而**不能**用 `\b`：中文与字母都属于
+  /// `\w`，「答案B」里 B 前面没有单词边界，用 `\b` 会把这种卷面常见写法整段漏检。
+  static String _answerLettersIn(String s) {
+    final out = <String>[];
+    for (final m
+        in RegExp(r'(?<![A-Za-z])([A-Ha-h])(?![A-Za-z])').allMatches(s)) {
+      final c = m.group(1)!.toUpperCase();
+      if (!out.contains(c)) out.add(c);
+    }
+    return out.join();
   }
 
   /// 两个选项正文是否指同一个选项。

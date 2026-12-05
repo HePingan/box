@@ -1082,6 +1082,49 @@ class QuizPluginEntry {
   /// 全部裸奔（OCR 失败 / 未授权 / 低置信度 / 未开启搜题方式…）。11-17 那个
   /// 「过程区写着识别成功、结论区却是未搜到」的故障在这些路径上还能复发。
   /// 收成一个出口之后，新增任何 miss 分支都不可能再绕过守卫。
+  ///
+  /// miss 态答案正文的「不变量」清洗器。
+  ///
+  /// 返回 `null` 表示原值合规、无需改动；返回非 null 表示原值看起来在
+  /// **断言一个答案**（那是命中态才允许的事），必须换成标准未命中提示。
+  ///
+  /// 这条不变量是 2026-12-05 从真机事故反推出来的：
+  /// 本地题库正确为 A，悬浮窗 miss 态却显示「答案：C」，而 C 是卷面上
+  /// 「您选择」的字母 —— 有调用点把用户的选择当成答案塞进了 miss 分支。
+  /// 不去猜是哪一个调用点，直接在唯一入口立规矩：
+  /// **未命中态绝不允许给出答案。**
+  @visibleForTesting
+  static String? sanitizeMissAnswers(String answers) {
+    final t = answers.trim();
+    if (t.isEmpty) return null;
+
+    // 整个正文就是个字母：直接当「没搜到答案」。
+    if (t.length == 1 && RegExp(r'^[A-Ha-h]$').hasMatch(t)) {
+      return _missStdText;
+    }
+
+    // 「答案…C」这种断言式文本（含「正确答案A」，含全角冒号）。
+    // 注意 `(?![A-Za-z])`：`答案：Confidence` 不该被误判成字母 C。
+    final assertion = RegExp(r'答案\s*[:：]?\s*[A-Ha-h](?![A-Za-z])');
+    if (assertion.hasMatch(t)) {
+      return _missStdText;
+    }
+    return null;
+  }
+
+  /// 卫兵替换用的标准未命中文案（与 visionMissHint 同源，避免两份措辞漂移）。
+  static String get _missStdText => visionMissHint(isVisionRunning: false);
+
+  /// 指纹只取前 8 位进日志：够定位，不至于把整串设备级哈希写进 logcat。
+  static String _fpPrefix(String fingerprint) =>
+      fingerprint.length <= 8 ? fingerprint : fingerprint.substring(0, 8);
+
+  /// 日志裁剪：单行化 + 截断，避免脏串把日志刷爆（也避免把题干原文写进日志）。
+  static String _clipForLog(String s) {
+    final oneLine = s.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return oneLine.length <= 60 ? oneLine : '${oneLine.substring(0, 60)}…';
+  }
+
   static Future<void> _pushMiss({
     required String fingerprint,
     required String question,
@@ -1089,6 +1132,24 @@ class QuizPluginEntry {
     required QuizConfig config,
   }) async {
     if (_missPaintBlocked(fingerprint)) return;
+
+    // ⚠️ 2026-12-05 第一分叉点必须留痕 + 脏数据拦截。
+    //
+    // 真机复现（两次以上记 12 分那题）：本地题库正确答案是 A，悬浮窗 miss 态
+    // 却输出「答案：C」，而 C 正是卷面「您选择」的字母。同期徽章是灰的「未命中」。
+    // 也就是说：**某个调用点把「用户选择」当成了答案 `answers` 推进来**。
+    //
+    // 这里不猜是哪一个调用点，直接在唯一入口上立不变量：
+    //   miss 态（= 没搜到答案）绝不允许携带「答案：X」这种断言。
+    // 命中就给一条标准未命中提示，并把原始值打进日志 —— 静默改写不留痕的话，
+    // 「没触发 / 被拦下 / 写错了」三种故障长得一模一样（460 教训）。
+    final sanitized = sanitizeMissAnswers(answers);
+    if (sanitized != null) {
+      debugPrint('[QUIZ][WARN] miss-answers-look-like-answer '
+          'fp=${_fpPrefix(fingerprint)} raw=${_clipForLog(answers)}');
+      answers = sanitized;
+    }
+
     // 记下来：这条提示接下来 6 秒内不许被同题的 searching 清空（见 _applyMissSticky）。
     _lastMissFingerprint = fingerprint;
     _lastMissAnswers = answers;

@@ -5054,13 +5054,19 @@ private fun probeFromSavedRegionForAnswer(attempt: Int = 0) {
             }
             keep.add(cleaned)
         } else {
-            // 兜底：首行非噪声
+            // 兜底：首行非噪声。
+            //
+            // ⚠️ 2026-12-05 修「不属于答案的文本被伪装成答案」。
+            // 旧版这里无条件拼 "答案：$it"，于是任何首行（用户选项、诊断文案、
+            // 「读屏失败：xxx」）都会变成「答案：xxx」，与徽章「未命中」直接矛盾
+            // （用户截图：未命中 + 答案：C，而 C 是卷面上「您选择」的字母）。
+            // 兜底只负责「别把噪声放出去」，不负责「把普通文本升格成答案」。
             lines.firstOrNull {
                 !it.startsWith("匹配题目") &&
                     !it.startsWith("选项") &&
                     !it.startsWith("解析") &&
                     !it.contains("相似度")
-            }?.let { keep.add(if (it.startsWith("答案")) it else "答案：$it") }
+            }?.let { keep.add(it) }
         }
         if (includeSimilarity) {
             val simLine = lines.firstOrNull { it.contains("相似度") }
@@ -6014,11 +6020,44 @@ internal fun missDisplayAnswer(rawAnswer: String): String {
         .filter { it.isNotEmpty() && it != "未命中" }
         .joinToString(" ")
         .trim()
+
+    // ⚠️ 2026-12-05 不变量护栏：未命中态绝不允许输出「答案：X」。
+    //
+    // 用户截图（两次以上记 12 分那题）：徽章灰「未命中」，正文却是「答案：C」，
+    // 而卷面判分行写着「答案 A 您选择 C」—— C 是用户选的，不是正确答案。
+    // 根因是 Dart 侧把「用户选择」当答案推进 miss 分支（见 quiz_plugin_entry
+    // 的 _pushMiss），但**这里必须独立兜底**：徽章与正文由两个函数分别算，
+    // 只要上游送来一个像答案的字符串，就会出现「未命中 + 答案：C」的自相矛盾。
+    // 宁可只说「未搜到答案」，也绝不把可能是错的东西当答案展示。
+    if (looksLikeAnswerAssertion(reason)) {
+        // 用固定 tag 而不是类内 private TAG：本函数所在文件的 TAG 是 private，
+        // 顶层 helper 拿不到；固定 tag 也便于 `adb logcat -s QuizMissOverlay` 过滤。
+        Log.w("QuizMissOverlay", "dropped answer-like reason: ${reason.take(40)}")
+        return "未搜到答案 · $steps"
+    }
+
     return if (reason.isEmpty()) {
         "未搜到答案 · $steps"
     } else {
         "$reason · $steps"
     }
+}
+
+/**
+ * 判断一段 miss 原因文本是否「看起来在断言答案」。
+ *
+ * 命中即视为脏数据（Dart 侧把选项字母当答案推进来），调用方必须丢弃该原因。
+ * 纯函数、无副作用，供 Dart/Kotlin 双侧契约测试直接调用。
+ *
+ * 判据（任一命中即为脏）：
+ * 1. 出现「答案/正确答案」+ 可选冒号 + 单个 A-H 字母（如「答案：C」「正确答案A」）；
+ * 2. 整段就是单个 A-H 字母（如「C」）。
+ */
+internal fun looksLikeAnswerAssertion(text: String): Boolean {
+    val t = text.trim()
+    if (t.isEmpty()) return false
+    if (t.length == 1 && t[0].uppercaseChar() in 'A'..'H') return true
+    return Regex("""答案\s*[:：]?\s*[A-Ha-h](?![A-Za-z])""").containsMatchIn(t)
 }
 
 /** 标题栏相似度胶囊（徽章）的文案 + 配色（纯函数，可单测，不依赖 Service 实例）。 */
